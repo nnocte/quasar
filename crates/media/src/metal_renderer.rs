@@ -1,0 +1,1014 @@
+use crate::vt_decoder::{release_frame, DecodedFrame};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ColorAdjust {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl Default for ColorAdjust {
+    fn default() -> Self {
+        Self { brightness: 0.0, contrast: 1.0, saturation: 1.0 }
+    }
+}
+
+pub fn yuv_rows(full_range: bool, bt2020: bool) -> [[f32; 4]; 3] {
+    let (kr, kb) = if bt2020 { (0.2627, 0.0593) } else { (0.2126, 0.0722) };
+    let (y_scale, y_off, c_scale) = if full_range {
+        (1.0f32, 0.0f32, 1.0f32)
+    } else {
+        (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0)
+    };
+    let r_scale = 2.0 * (1.0 - kr);
+    let b_scale = 2.0 * (1.0 - kb);
+    let g_cb = -2.0 * (1.0 - kb) * kb / (1.0 - kr - kb);
+    let g_cr = -2.0 * (1.0 - kr) * kr / (1.0 - kr - kb);
+    [
+        [y_scale, 0.0, r_scale * c_scale, y_off],
+        [y_scale, g_cb * c_scale, g_cr * c_scale, y_off],
+        [y_scale, b_scale * c_scale, 0.0, y_off],
+    ]
+}
+
+pub fn release_test_frame(frame: &DecodedFrame) {
+    release_frame(frame);
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::ffi::*;
+    use metal::foreign_types::{ForeignType, ForeignTypeRef};
+    use metal::*;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms {
+    float2 quad_scale;
+    float2 quad_offset;
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 misc;
+};
+struct VSOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+vertex VSOut vertex_main(uint vid [[vertex_id]],
+                         device const float4* verts [[buffer(0)]],
+                         constant Uniforms& u [[buffer(1)]]) {
+    VSOut o;
+    float4 v = verts[vid];
+    o.uv = float2(v.z, 1.0 - v.w);
+    o.pos = float4(v.xy * u.quad_scale + u.quad_offset, 0.0, 1.0);
+    return o;
+}
+fragment float4 fragment_main(VSOut in [[stage_in]],
+                              texture2d<float> yTex [[texture(0)]],
+                              texture2d<float> uvTex [[texture(1)]],
+                              sampler smp [[sampler(0)]],
+                              constant Uniforms& u [[buffer(1)]]) {
+    float y = yTex.sample(smp, in.uv).r;
+    float2 cbcr = uvTex.sample(smp, in.uv).rg - 0.5;
+    float3 yuv = float3(y, cbcr.x, cbcr.y);
+    float3 rgb;
+    rgb.x = dot(u.row0.xyz, yuv) + u.row0.w;
+    rgb.y = dot(u.row1.xyz, yuv) + u.row1.w;
+    rgb.z = dot(u.row2.xyz, yuv) + u.row2.w;
+    rgb = (rgb - 0.5) * u.misc.y + 0.5 + u.misc.x;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = mix(float3(luma), rgb, u.misc.z);
+    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+
+struct HudUniforms {
+    float2 pill_origin;
+    float2 pill_size;
+    float2 viewport;
+    float2 pad;
+    float2 char_size;
+    float2 atlas_cell;
+    float2 inv_atlas;
+    float radius;
+    float atlas_scale;
+    uint len;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint chars[64];
+};
+struct HudVSOut {
+    float4 pos [[position]];
+    float2 local_px;
+};
+vertex HudVSOut hud_vertex(uint vid [[vertex_id]],
+                           constant HudUniforms& u [[buffer(0)]]) {
+    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
+    float2 local_px = corner * u.pill_size;
+    float2 screen_px = u.pill_origin + local_px;
+    float2 ndc = float2((screen_px.x / u.viewport.x) * 2.0 - 1.0,
+                        1.0 - (screen_px.y / u.viewport.y) * 2.0);
+    HudVSOut o;
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.local_px = local_px;
+    return o;
+}
+fragment float4 hud_fragment(HudVSOut in [[stage_in]],
+                             texture2d<float> atlas [[texture(0)]],
+                             sampler smp [[sampler(0)]],
+                             constant HudUniforms& u [[buffer(0)]]) {
+    float2 half_size = u.pill_size * 0.5;
+    float2 q = abs(in.local_px - half_size) - (half_size - u.radius);
+    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u.radius;
+    float pill_alpha = clamp(0.5 - dist, 0.0, 1.0);
+    if (pill_alpha <= 0.001) {
+        discard_fragment();
+    }
+    float border = clamp(1.0 - abs(dist + 0.5), 0.0, 1.0) * 0.14;
+    float2 p = in.local_px - u.pad;
+    float text_cov = 0.0;
+    if (p.x >= 0.0 && p.y >= 0.0 && p.y < u.char_size.y) {
+        int col = int(floor(p.x / u.char_size.x));
+        if (col >= 0 && col < int(u.len)) {
+            uint word = u.chars[col >> 2];
+            uint ch = (word >> ((col & 3) * 8)) & 0xFFu;
+            if (ch > 32u && ch <= 126u) {
+                int glyph_idx = int(ch) - 32;
+                float gx = (p.x - float(col) * u.char_size.x) * u.atlas_scale + 1.0;
+                float gy = p.y * u.atlas_scale;
+                float2 uv = float2((float(glyph_idx) * u.atlas_cell.x + gx) * u.inv_atlas.x,
+                                   gy * u.inv_atlas.y);
+                text_cov = atlas.sample(smp, uv).r;
+            }
+        }
+    }
+    float3 bg_rgb = mix(float3(0.035, 0.045, 0.070), float3(1.0), border);
+    float bg_a = 0.78 * pill_alpha;
+    float fg_a = text_cov * pill_alpha;
+    float out_a = fg_a + bg_a * (1.0 - fg_a);
+    float3 out_rgb = (float3(0.95, 0.97, 1.0) * fg_a + bg_rgb * bg_a * (1.0 - fg_a)) / max(out_a, 1e-4);
+    return float4(out_rgb, out_a);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Uniforms {
+        quad_scale: [f32; 2],
+        quad_offset: [f32; 2],
+        rows: [[f32; 4]; 3],
+        misc: [f32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HudUniforms {
+        pill_origin: [f32; 2],
+        pill_size: [f32; 2],
+        viewport: [f32; 2],
+        pad: [f32; 2],
+        char_size: [f32; 2],
+        atlas_cell: [f32; 2],
+        inv_atlas: [f32; 2],
+        radius: f32,
+        atlas_scale: f32,
+        len: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
+        chars: [u32; 64],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSizeF64 {
+        width: f64,
+        height: f64,
+    }
+
+    extern "C" {
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *const c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextSetAllowsAntialiasing(c: *mut c_void, allows: bool);
+        fn CGContextSetShouldAntialias(c: *mut c_void, should: bool);
+        fn CGContextSetAllowsFontSmoothing(c: *mut c_void, allows: bool);
+        fn CGContextSetShouldSmoothFonts(c: *mut c_void, should: bool);
+        fn CGContextSetGrayFillColor(c: *mut c_void, gray: f64, alpha: f64);
+
+        fn CTFontCreateWithName(name: CFStringRef, size: f64, matrix: *const c_void) -> *mut c_void;
+        fn CTFontGetGlyphsForCharacters(
+            font: *mut c_void,
+            characters: *const u16,
+            glyphs: *mut u16,
+            count: isize,
+        ) -> bool;
+        fn CTFontGetDescent(font: *mut c_void) -> f64;
+        fn CTFontGetAdvancesForGlyphs(
+            font: *mut c_void,
+            orientation: u32,
+            glyphs: *const u16,
+            advances: *mut CGSizeF64,
+            count: isize,
+        ) -> f64;
+        fn CTFontDrawGlyphs(
+            font: *mut c_void,
+            glyphs: *const u16,
+            positions: *const CGPoint,
+            count: usize,
+            context: *mut c_void,
+        );
+    }
+
+    const HUD_GLYPH_COUNT: usize = 95;
+    const HUD_ATLAS_CELL_W: usize = 16;
+    const HUD_ATLAS_CELL_H: usize = 28;
+    const HUD_ATLAS_W: usize = HUD_GLYPH_COUNT * HUD_ATLAS_CELL_W;
+    const HUD_ATLAS_H: usize = HUD_ATLAS_CELL_H;
+    const HUD_ATLAS_FONT_PX: f64 = 22.0;
+    const K_CG_IMAGE_ALPHA_ONLY: u32 = 7;
+
+    struct HudAtlas {
+        texture: Texture,
+        advance_px: f32,
+    }
+
+    fn build_hud_atlas(device: &DeviceRef) -> Option<HudAtlas> {
+        let mut pixels = vec![0u8; HUD_ATLAS_W * HUD_ATLAS_H];
+        let mut advance_px = 13.25f32;
+        unsafe {
+            let ctx = CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                HUD_ATLAS_W,
+                HUD_ATLAS_H,
+                8,
+                HUD_ATLAS_W,
+                ptr::null(),
+                K_CG_IMAGE_ALPHA_ONLY,
+            );
+            if ctx.is_null() {
+                return None;
+            }
+            let font_name = cf_string("Menlo-Regular");
+            let mut font = CTFontCreateWithName(font_name, HUD_ATLAS_FONT_PX, ptr::null());
+            release(font_name);
+            if font.is_null() {
+                let fallback = cf_string("Courier");
+                font = CTFontCreateWithName(fallback, HUD_ATLAS_FONT_PX, ptr::null());
+                release(fallback);
+            }
+            if font.is_null() {
+                release(ctx.cast());
+                return None;
+            }
+
+            let mut chars = [0u16; HUD_GLYPH_COUNT];
+            let mut glyphs = [0u16; HUD_GLYPH_COUNT];
+            for (i, ch) in chars.iter_mut().enumerate() {
+                *ch = (32 + i) as u16;
+            }
+            let _ = CTFontGetGlyphsForCharacters(font, chars.as_ptr(), glyphs.as_mut_ptr(), HUD_GLYPH_COUNT as isize);
+
+            let zero_idx = (b'0' - 32) as usize;
+            let mut adv = CGSizeF64 { width: 0.0, height: 0.0 };
+            let _ = CTFontGetAdvancesForGlyphs(font, 0, &glyphs[zero_idx], &mut adv, 1);
+            if adv.width > 6.0 && adv.width <= (HUD_ATLAS_CELL_W - 2) as f64 {
+                advance_px = adv.width as f32;
+            }
+
+            let descent = CTFontGetDescent(font).clamp(2.0, 10.0);
+            let baseline_y = (descent + 2.0).min((HUD_ATLAS_CELL_H - 4) as f64);
+            let mut positions = [CGPoint { x: 0.0, y: 0.0 }; HUD_GLYPH_COUNT];
+            for (i, pos) in positions.iter_mut().enumerate() {
+                pos.x = (i * HUD_ATLAS_CELL_W) as f64 + 1.0;
+                pos.y = baseline_y;
+            }
+
+            CGContextSetAllowsAntialiasing(ctx, true);
+            CGContextSetShouldAntialias(ctx, true);
+            CGContextSetAllowsFontSmoothing(ctx, false);
+            CGContextSetShouldSmoothFonts(ctx, false);
+            CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+            CTFontDrawGlyphs(font, glyphs.as_ptr(), positions.as_ptr(), HUD_GLYPH_COUNT, ctx);
+
+            release(font.cast());
+            release(ctx.cast());
+        }
+
+        let desc = TextureDescriptor::new();
+        desc.set_texture_type(MTLTextureType::D2);
+        desc.set_pixel_format(MTLPixelFormat::R8Unorm);
+        desc.set_width(HUD_ATLAS_W as u64);
+        desc.set_height(HUD_ATLAS_H as u64);
+        desc.set_storage_mode(MTLStorageMode::Shared);
+        desc.set_usage(MTLTextureUsage::ShaderRead);
+        let texture = device.new_texture(&desc);
+        texture.replace_region(
+            MTLRegion::new_3d(0, 0, 0, HUD_ATLAS_W as u64, HUD_ATLAS_H as u64, 1),
+            0,
+            pixels.as_ptr().cast(),
+            HUD_ATLAS_W as u64,
+        );
+        Some(HudAtlas { texture, advance_px })
+    }
+
+    pub struct MetalRenderer {
+        device: Device,
+        queue: CommandQueue,
+        pipeline: RenderPipelineState,
+        hud_pipeline: RenderPipelineState,
+        hud_atlas: Option<HudAtlas>,
+        hud_chars: [u32; 64],
+        hud_len: u32,
+        hud_scale: f32,
+        sampler: SamplerState,
+        quad_buffer: Buffer,
+        render_pass: RenderPassDescriptor,
+        cache: CVMetalTextureCacheRef,
+        pub layer: MetalLayer,
+        retained_cv_textures: VecDeque<CVMetalTextureRef>,
+        upload_ring: VecDeque<Texture>,
+        textures_since_flush: u64,
+        pub zero_copy_textures: u64,
+        pub uploaded_textures: u64,
+        pub last_present_ns: f64,
+    }
+
+    type RendererResult<T> = Result<T, String>;
+
+    const CACHE_FLUSH_EVERY: u64 = 90;
+
+    impl MetalRenderer {
+        pub fn new() -> RendererResult<Self> {
+            Self::new_with_vsync(false)
+        }
+
+        pub fn new_with_vsync(vsync: bool) -> RendererResult<Self> {
+            let device = Device::system_default().ok_or("no Metal device")?;
+            let queue = device.new_command_queue();
+            let options = CompileOptions::new();
+            let library = device
+                .new_library_with_source(SHADER, &options)
+                .map_err(|e| format!("shader compile: {e}"))?;
+            let vertex_fn = library.get_function("vertex_main", None).map_err(|e| format!("{e:?}"))?;
+            let fragment_fn = library.get_function("fragment_main", None).map_err(|e| format!("{e:?}"))?;
+            let descriptor = RenderPipelineDescriptor::new();
+            descriptor.set_vertex_function(Some(&vertex_fn));
+            descriptor.set_fragment_function(Some(&fragment_fn));
+            let attachment = descriptor.color_attachments().object_at(0).expect("pipeline color attachment 0");
+            attachment.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            let pipeline = device.new_render_pipeline_state(&descriptor).map_err(|e| format!("pipeline: {e}"))?;
+
+            let hud_vs = library.get_function("hud_vertex", None).map_err(|e| format!("{e:?}"))?;
+            let hud_fs = library.get_function("hud_fragment", None).map_err(|e| format!("{e:?}"))?;
+            let hud_desc = RenderPipelineDescriptor::new();
+            hud_desc.set_vertex_function(Some(&hud_vs));
+            hud_desc.set_fragment_function(Some(&hud_fs));
+            let hud_att = hud_desc.color_attachments().object_at(0).expect("hud color attachment 0");
+            hud_att.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            hud_att.set_blending_enabled(true);
+            hud_att.set_rgb_blend_operation(MTLBlendOperation::Add);
+            hud_att.set_alpha_blend_operation(MTLBlendOperation::Add);
+            hud_att.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
+            hud_att.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+            hud_att.set_source_alpha_blend_factor(MTLBlendFactor::One);
+            hud_att.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+            let hud_pipeline = device
+                .new_render_pipeline_state(&hud_desc)
+                .map_err(|e| format!("hud pipeline: {e}"))?;
+            let hud_atlas = build_hud_atlas(&device);
+
+            let sampler_desc = SamplerDescriptor::new();
+            sampler_desc.set_mag_filter(MTLSamplerMinMagFilter::Linear);
+            sampler_desc.set_min_filter(MTLSamplerMinMagFilter::Linear);
+            sampler_desc.set_address_mode_s(MTLSamplerAddressMode::ClampToEdge);
+            sampler_desc.set_address_mode_t(MTLSamplerAddressMode::ClampToEdge);
+            let sampler = device.new_sampler(&sampler_desc);
+
+            let quad_data: [f32; 16] = [
+                -1.0, -1.0, 0.0, 0.0,
+                1.0, -1.0, 1.0, 0.0,
+                -1.0, 1.0, 0.0, 1.0,
+                1.0, 1.0, 1.0, 1.0,
+            ];
+            let quad_buffer = device.new_buffer_with_data(
+                quad_data.as_ptr().cast(),
+                (quad_data.len() * std::mem::size_of::<f32>()) as u64,
+                MTLResourceOptions::StorageModeShared,
+            );
+
+            let render_pass = with_autorelease_pool(|| {
+                let pass = RenderPassDescriptor::new();
+                let att = pass.color_attachments().object_at(0).expect("render pass color attachment 0");
+                att.set_clear_color(MTLClearColor::new(0.0, 0.0, 0.0, 1.0));
+                att.set_store_action(MTLStoreAction::Store);
+                pass.to_owned()
+            });
+
+            let mut cache: CVMetalTextureCacheRef = ptr::null_mut();
+            let cache_attrs = empty_dict();
+            let device_ptr = device.as_ptr().cast::<c_void>();
+            let status = with_autorelease_pool(|| unsafe {
+                CVMetalTextureCacheCreate(K_CF_ALLOCATOR_DEFAULT, cache_attrs, device_ptr, ptr::null(), &mut cache)
+            });
+            release(cache_attrs);
+            if status != 0 || cache.is_null() {
+                eprintln!("[metal] CVMetalTextureCacheCreate failed ({status}); upload path only");
+                cache = ptr::null_mut();
+            }
+
+            let layer = MetalLayer::new();
+            layer.set_device(&device);
+            layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            layer.set_presents_with_transaction(false);
+            layer.set_framebuffer_only(true);
+            layer.set_opaque(true);
+            layer.remove_all_animations();
+            layer.set_display_sync_enabled(vsync);
+            layer.set_maximum_drawable_count(if vsync { 2 } else { 3 });
+
+            Ok(Self {
+                device,
+                queue,
+                pipeline,
+                hud_pipeline,
+                hud_atlas,
+                hud_chars: [0u32; 64],
+                hud_len: 0,
+                hud_scale: 2.0,
+                sampler,
+                quad_buffer,
+                render_pass,
+                cache,
+                layer,
+                retained_cv_textures: VecDeque::with_capacity(12),
+                upload_ring: VecDeque::with_capacity(12),
+                textures_since_flush: 0,
+                zero_copy_textures: 0,
+                uploaded_textures: 0,
+                last_present_ns: 0.0,
+            })
+        }
+
+        pub fn set_hud_scale(&mut self, scale: f32) {
+            if scale.is_finite() && scale > 0.25 {
+                self.hud_scale = scale.clamp(1.0, 4.0);
+            }
+        }
+
+        pub fn set_hud_text(&mut self, text: Option<&str>) {
+            let Some(s) = text.filter(|t| !t.is_empty()) else {
+                self.hud_len = 0;
+                return;
+            };
+            self.hud_chars.fill(0);
+            let mut count = 0usize;
+            for ch in s.chars() {
+                if count >= 256 {
+                    break;
+                }
+                let ascii = if ch.is_ascii() {
+                    let b = ch as u8;
+                    if (32..=126).contains(&b) { b } else { b' ' }
+                } else {
+                    match ch {
+                        '·' | '•' => b'|',
+                        '×' => b'x',
+                        '−' | '–' | '—' => b'-',
+                        _ => b'?',
+                    }
+                };
+                self.hud_chars[count >> 2] |= (ascii as u32) << ((count & 3) * 8);
+                count += 1;
+            }
+            self.hud_len = count as u32;
+        }
+
+        pub fn layer_ptr(&self) -> *mut c_void {
+            self.layer.as_ptr().cast::<c_void>()
+        }
+
+        fn uniforms_for(
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            adjust: ColorAdjust,
+            full_range: bool,
+            is_10bit: bool,
+        ) -> (Uniforms, bool) {
+            let (sw, sh) = (src_w.max(1) as f32, src_h.max(1) as f32);
+            let (dw, dh) = (dst_w.max(1) as f32, dst_h.max(1) as f32);
+            let src_aspect = sw / sh;
+            let dst_aspect = dw / dh;
+            let (sx, sy) = if src_aspect > dst_aspect {
+                (1.0, dst_aspect / src_aspect)
+            } else {
+                (src_aspect / dst_aspect, 1.0)
+            };
+            let fills_viewport = sx >= 0.9995 && sy >= 0.9995;
+            let bt2020 = is_10bit && src_w >= 2560;
+            (
+                Uniforms {
+                    quad_scale: [sx, sy],
+                    quad_offset: [0.0, 0.0],
+                    rows: yuv_rows(full_range, bt2020),
+                    misc: [adjust.brightness, adjust.contrast, adjust.saturation, 0.0],
+                },
+                fills_viewport,
+            )
+        }
+
+        fn cv_texture(&mut self, pb: CVPixelBufferRef, format: u64, plane: usize, w: u32, h: u32) -> RendererResult<*const TextureRef> {
+            if self.cache.is_null() {
+                return Err("no CVMetalTextureCache".to_string());
+            }
+            let mut tex: CVMetalTextureRef = ptr::null_mut();
+            let status = unsafe {
+                CVMetalTextureCacheCreateTextureFromImage(
+                    K_CF_ALLOCATOR_DEFAULT,
+                    self.cache,
+                    pb,
+                    ptr::null(),
+                    format,
+                    w as usize,
+                    h as usize,
+                    plane,
+                    &mut tex,
+                )
+            };
+            if status != 0 || tex.is_null() {
+                return Err(format!("CVMetalTextureCacheCreateTextureFromImage failed ({status})"));
+            }
+            self.zero_copy_textures += 1;
+            self.retained_cv_textures.push_back(tex);
+            self.textures_since_flush += 1;
+            unsafe {
+                let mtl = CVMetalTextureGetTexture(tex);
+                if mtl.is_null() {
+                    return Err("CVMetalTextureGetTexture returned null".to_string());
+                }
+                Ok(TextureRef::from_ptr(mtl.cast()))
+            }
+        }
+
+        // WHY: run cache cleanup after commit so GPU work starts immediately.
+        fn post_commit_maintenance(&mut self) {
+            while self.retained_cv_textures.len() > 8 {
+                if let Some(old) = self.retained_cv_textures.pop_front() {
+                    release(old.cast());
+                }
+            }
+            if !self.cache.is_null() && self.textures_since_flush >= CACHE_FLUSH_EVERY {
+                self.textures_since_flush = 0;
+                unsafe {
+                    CVMetalTextureCacheFlush(self.cache, 0);
+                }
+            }
+        }
+
+        fn upload_plane(&self, pb: CVPixelBufferRef, plane: usize, format: MTLPixelFormat) -> RendererResult<Texture> {
+            let w = unsafe { CVPixelBufferGetWidthOfPlane(pb, plane) } as u64;
+            let h = unsafe { CVPixelBufferGetHeightOfPlane(pb, plane) } as u64;
+            let desc = TextureDescriptor::new();
+            desc.set_texture_type(MTLTextureType::D2);
+            desc.set_pixel_format(format);
+            desc.set_width(w);
+            desc.set_height(h);
+            desc.set_storage_mode(MTLStorageMode::Shared);
+            desc.set_usage(MTLTextureUsage::ShaderRead);
+            let texture = self.device.new_texture(&desc);
+            let locked = unsafe { CVPixelBufferLockBaseAddress(pb, 1) };
+            if locked != 0 {
+                return Err("CVPixelBufferLockBaseAddress failed".to_string());
+            }
+            let base = unsafe { CVPixelBufferGetBaseAddressOfPlane(pb, plane) };
+            let bpr = unsafe { CVPixelBufferGetBytesPerRowOfPlane(pb, plane) };
+            texture.replace_region(MTLRegion::new_3d(0, 0, 0, w, h, 1), 0, base, bpr as u64);
+            unsafe { CVPixelBufferUnlockBaseAddress(pb, 1) };
+            Ok(texture)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode(
+            &mut self,
+            target: &TextureRef,
+            present_drawable: Option<&MetalDrawableRef>,
+            y_tex: &TextureRef,
+            uv_tex: &TextureRef,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            adjust: ColorAdjust,
+            full_range: bool,
+            is_10bit: bool,
+        ) {
+            let start = std::time::Instant::now();
+            let (uniforms, fills_viewport) =
+                Self::uniforms_for(src_w, src_h, dst_w, dst_h, adjust, full_range, is_10bit);
+            let attachment = self
+                .render_pass
+                .color_attachments()
+                .object_at(0)
+                .expect("render pass color attachment 0");
+            attachment.set_texture(Some(target));
+            attachment.set_load_action(if fills_viewport {
+                MTLLoadAction::DontCare
+            } else {
+                MTLLoadAction::Clear
+            });
+
+            let command = self.queue.new_command_buffer();
+            let encoder = command.new_render_command_encoder(&self.render_pass);
+            // WHY: clear texture immediately so the reusable descriptor never retains a drawable.
+            attachment.set_texture(None);
+
+            encoder.set_render_pipeline_state(&self.pipeline);
+            encoder.set_vertex_buffer(0, Some(&self.quad_buffer), 0);
+            encoder.set_vertex_bytes(
+                1,
+                std::mem::size_of::<Uniforms>() as u64,
+                ptr::addr_of!(uniforms).cast(),
+            );
+            encoder.set_fragment_bytes(
+                1,
+                std::mem::size_of::<Uniforms>() as u64,
+                ptr::addr_of!(uniforms).cast(),
+            );
+            encoder.set_fragment_texture(0, Some(y_tex));
+            encoder.set_fragment_texture(1, Some(uv_tex));
+            encoder.set_fragment_sampler_state(0, Some(&self.sampler));
+            encoder.draw_primitives(MTLPrimitiveType::TriangleStrip, 0, 4);
+
+            if self.hud_len > 0 {
+                if let Some(atlas) = &self.hud_atlas {
+                    let scale = self.hud_scale;
+                    let atlas_scale = 2.0 / scale;
+                    let char_w = atlas.advance_px * 0.5 * scale;
+                    let char_h = (HUD_ATLAS_CELL_H as f32) * 0.5 * scale;
+                    let pad_x = 8.0 * scale;
+                    let pad_y = 3.0 * scale;
+                    let margin_x = 10.0 * scale;
+                    let margin_y = 8.0 * scale;
+                    let max_pill_w = (dst_w as f32 - margin_x * 2.0).max(char_w + pad_x * 2.0);
+                    let pill_w = ((self.hud_len as f32) * char_w + pad_x * 2.0).min(max_pill_w);
+                    let pill_h = char_h + pad_y * 2.0;
+                    let hud_u = HudUniforms {
+                        pill_origin: [margin_x, margin_y],
+                        pill_size: [pill_w, pill_h],
+                        viewport: [dst_w.max(1) as f32, dst_h.max(1) as f32],
+                        pad: [pad_x, pad_y],
+                        char_size: [char_w, char_h],
+                        atlas_cell: [HUD_ATLAS_CELL_W as f32, HUD_ATLAS_CELL_H as f32],
+                        inv_atlas: [1.0 / (HUD_ATLAS_W as f32), 1.0 / (HUD_ATLAS_H as f32)],
+                        radius: 6.0 * scale,
+                        atlas_scale,
+                        len: self.hud_len,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                        chars: self.hud_chars,
+                    };
+                    encoder.set_render_pipeline_state(&self.hud_pipeline);
+                    encoder.set_vertex_bytes(
+                        0,
+                        std::mem::size_of::<HudUniforms>() as u64,
+                        ptr::addr_of!(hud_u).cast(),
+                    );
+                    encoder.set_fragment_bytes(
+                        0,
+                        std::mem::size_of::<HudUniforms>() as u64,
+                        ptr::addr_of!(hud_u).cast(),
+                    );
+                    encoder.set_fragment_texture(0, Some(&atlas.texture));
+                    encoder.set_fragment_sampler_state(0, Some(&self.sampler));
+                    encoder.draw_primitives(MTLPrimitiveType::TriangleStrip, 0, 4);
+                }
+            }
+
+            encoder.end_encoding();
+            if let Some(drawable) = present_drawable {
+                command.present_drawable(drawable);
+            }
+            command.commit();
+            self.last_present_ns = start.elapsed().as_secs_f64() * 1e9;
+            self.post_commit_maintenance();
+        }
+
+        // WHY: swap in any newer frame after next_drawable() wait to avoid presenting stale frames.
+        pub fn present_to_layer_with_refresh<F>(
+            &mut self,
+            frame: &mut DecodedFrame,
+            adjust: ColorAdjust,
+            mut refresh_latest: F,
+        ) -> RendererResult<(bool, bool)>
+        where
+            F: FnMut() -> Option<DecodedFrame>,
+        {
+            with_autorelease_pool(|| {
+                let Some(ptr) = self.layer.next_drawable().map(|d| d as *const MetalDrawableRef) else {
+                    return Ok((false, false));
+                };
+                let mut refreshed = false;
+                if let Some(newer) = refresh_latest() {
+                    let stale = std::mem::replace(frame, newer);
+                    release_frame(&stale);
+                    refreshed = true;
+                }
+                let drawable = unsafe { &*ptr };
+                self.present_frame(frame, drawable, adjust)?;
+                Ok((true, refreshed))
+            })
+        }
+
+        pub fn present_frame(
+            &mut self,
+            frame: &DecodedFrame,
+            drawable: &MetalDrawableRef,
+            adjust: ColorAdjust,
+        ) -> RendererResult<()> {
+            let target = drawable.texture();
+            let full_range = matches!(frame.pixel_format, PIXEL_FORMAT_NV12_FULL | PIXEL_FORMAT_P010_FULL);
+            let (y_format, uv_format, is_p010) = match frame.pixel_format {
+                PIXEL_FORMAT_P010_VIDEO | PIXEL_FORMAT_P010_FULL => (MTL_R16_UNORM, MTL_RG16_UNORM, true),
+                _ => (MTL_R8_UNORM, MTL_RG8_UNORM, false),
+            };
+            let src_w = frame.width;
+            let src_h = frame.height;
+            let dst_w = target.width() as u32;
+            let dst_h = target.height() as u32;
+
+            let textures = self.cv_texture(frame.pixel_buffer, y_format, 0, src_w, src_h).and_then(|y| {
+                Ok((y, self.cv_texture(frame.pixel_buffer, uv_format, 1, src_w / 2, src_h / 2)?))
+            });
+            match textures {
+                Ok((y_tex_ptr, uv_ptr)) => {
+                    let y_tex = unsafe { &*y_tex_ptr };
+                    let uv_tex = unsafe { &*uv_ptr };
+                    self.encode(target, Some(drawable), y_tex, uv_tex, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    Ok(())
+                }
+                Err(_) => {
+                    let (y_fmt, uv_fmt) = if is_p010 {
+                        (MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm)
+                    } else {
+                        (MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm)
+                    };
+                    let y_tex = self.upload_plane(frame.pixel_buffer, 0, y_fmt)?;
+                    let uv_tex = self.upload_plane(frame.pixel_buffer, 1, uv_fmt)?;
+                    self.upload_ring.push_back(y_tex);
+                    self.upload_ring.push_back(uv_tex);
+                    while self.upload_ring.len() > 8 {
+                        self.upload_ring.pop_front();
+                    }
+                    self.uploaded_textures += 1;
+                    let (y_owned, uv_owned): (Texture, Texture) = {
+                        let n = self.upload_ring.len();
+                        (self.upload_ring[n - 2].clone(), self.upload_ring[n - 1].clone())
+                    };
+                    self.encode(target, Some(drawable), &y_owned, &uv_owned, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    Ok(())
+                }
+            }
+        }
+
+        pub fn render_offscreen(&mut self, frame: &DecodedFrame, width: u32, height: u32) -> RendererResult<Texture> {
+            with_autorelease_pool(|| {
+                let desc = TextureDescriptor::new();
+                desc.set_texture_type(MTLTextureType::D2);
+                desc.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+                desc.set_width(width as u64);
+                desc.set_height(height as u64);
+                desc.set_storage_mode(MTLStorageMode::Shared);
+                desc.set_usage(MTLTextureUsage::RenderTarget);
+                let target = self.device.new_texture(&desc);
+                let full_range = matches!(frame.pixel_format, PIXEL_FORMAT_NV12_FULL | PIXEL_FORMAT_P010_FULL);
+                let is_p010 = matches!(frame.pixel_format, PIXEL_FORMAT_P010_VIDEO | PIXEL_FORMAT_P010_FULL);
+                let (yf, uvf) = if is_p010 {
+                    (MTL_R16_UNORM, MTL_RG16_UNORM)
+                } else {
+                    (MTL_R8_UNORM, MTL_RG8_UNORM)
+                };
+                let y_tex = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
+                let uv_tex = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
+                let (y_ptr, uv_ptr): (*const TextureRef, *const TextureRef) = (y_tex, uv_tex);
+                self.encode(
+                    &target,
+                    None,
+                    unsafe { &*y_ptr },
+                    unsafe { &*uv_ptr },
+                    frame.width,
+                    frame.height,
+                    width,
+                    height,
+                    ColorAdjust::default(),
+                    full_range,
+                    is_p010,
+                );
+                let sync = self.queue.new_command_buffer();
+                sync.commit();
+                sync.wait_until_completed();
+                Ok(target)
+            })
+        }
+
+        pub fn readback_bgra(&self, texture: &TextureRef) -> Vec<u8> {
+            let w = texture.width() as usize;
+            let h = texture.height() as usize;
+            let mut out = vec![0u8; w * h * 4];
+            texture.get_bytes(out.as_mut_ptr().cast(), (w * 4) as u64, MTLRegion::new_3d(0, 0, 0, w as u64, h as u64, 1), 0);
+            out
+        }
+
+        pub fn make_test_frame(&self, width: u32, height: u32) -> RendererResult<DecodedFrame> {
+            let attrs = unsafe {
+                let k1 = cf_string("IOSurfaceProperties");
+                let v1 = empty_dict();
+                let k2 = cf_string("MetalCompatibility");
+                let pairs = [(k1, v1), (k2, kCFBooleanTrue)];
+                let d = make_dict(&pairs);
+                release(k1);
+                release(v1);
+                release(k2);
+                d
+            };
+            let mut pb: CVPixelBufferRef = ptr::null_mut();
+            let status = unsafe {
+                CVPixelBufferCreate(K_CF_ALLOCATOR_DEFAULT, width as usize, height as usize, PIXEL_FORMAT_NV12_VIDEO, attrs, &mut pb)
+            };
+            release(attrs);
+            if status != 0 || pb.is_null() {
+                return Err(format!("CVPixelBufferCreate failed ({status})"));
+            }
+            let locked = unsafe { CVPixelBufferLockBaseAddress(pb, 0) };
+            if locked != 0 {
+                release(pb.cast());
+                return Err("lock failed".to_string());
+            }
+            unsafe {
+                let plane0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
+                let bpr0 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                let plane1 = CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>();
+                let bpr1 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                let h0 = CVPixelBufferGetHeightOfPlane(pb, 0);
+                let h1 = CVPixelBufferGetHeightOfPlane(pb, 1);
+                let w1 = CVPixelBufferGetWidthOfPlane(pb, 1);
+                for y in 0..h0 {
+                    for x in 0..width as usize {
+                        *plane0.add(y * bpr0 + x) = (16 + (x * 219 / width.max(1) as usize)) as u8;
+                    }
+                }
+                for y in 0..h1 {
+                    for x in 0..w1 {
+                        *plane1.add(y * bpr1 + x * 2) = 128;
+                        *plane1.add(y * bpr1 + x * 2 + 1) = 128;
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+            }
+            Ok(DecodedFrame {
+                pixel_buffer: pb,
+                width,
+                height,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: std::time::Instant::now(),
+            })
+        }
+    }
+
+    impl Drop for MetalRenderer {
+        fn drop(&mut self) {
+            for tex in self.retained_cv_textures.drain(..) {
+                release(tex.cast());
+            }
+            release(self.cache.cast());
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    pub struct DummyTexture;
+
+    pub struct MetalRenderer {
+        pub zero_copy_textures: u64,
+        pub uploaded_textures: u64,
+        pub last_present_ns: f64,
+    }
+
+    impl MetalRenderer {
+        pub fn new() -> Result<Self, String> {
+            Self::new_with_vsync(false)
+        }
+
+        pub fn new_with_vsync(_vsync: bool) -> Result<Self, String> {
+            Err("Metal requires macOS".to_string())
+        }
+
+        pub fn set_hud_scale(&mut self, _scale: f32) {}
+
+        pub fn set_hud_text(&mut self, _text: Option<&str>) {}
+
+        pub fn layer_ptr(&self) -> *mut c_void {
+            ptr::null_mut()
+        }
+
+        pub fn present_to_layer_with_refresh<F>(
+            &mut self,
+            _frame: &mut DecodedFrame,
+            _adjust: ColorAdjust,
+            _refresh_latest: F,
+        ) -> Result<(bool, bool), String>
+        where
+            F: FnMut() -> Option<DecodedFrame>,
+        {
+            Err("Metal requires macOS".to_string())
+        }
+
+        pub fn render_offscreen(&mut self, _frame: &DecodedFrame, _width: u32, _height: u32) -> Result<DummyTexture, String> {
+            Err("Metal requires macOS".to_string())
+        }
+
+        pub fn readback_bgra(&self, _texture: &DummyTexture) -> Vec<u8> {
+            Vec::new()
+        }
+
+        pub fn make_test_frame(&self, _width: u32, _height: u32) -> Result<DecodedFrame, String> {
+            Err("Metal requires macOS".to_string())
+        }
+    }
+}
+
+pub use imp::MetalRenderer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt709_video_range_black_and_white_levels() {
+        let rows = yuv_rows(false, false);
+        let y_black = 16.0f32 / 255.0;
+        let y_white = 235.0f32 / 255.0;
+        for row in &rows {
+            let b = row[0] * y_black + row[3];
+            let w = row[0] * y_white + row[3];
+            assert!(b.abs() < 1e-5);
+            assert!((w - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_hud_renders_upright_glyphs_in_single_pass() {
+        let mut renderer = MetalRenderer::new().expect("renderer");
+        let frame = renderer.make_test_frame(640, 360).expect("test frame");
+        renderer.set_hud_scale(2.0);
+        renderer.set_hud_text(Some("TTTTTTTTTT"));
+        let tex = renderer.render_offscreen(&frame, 640, 360).expect("offscreen");
+        let pixels = renderer.readback_bgra(&tex);
+        release_test_frame(&frame);
+
+        let mut top_sum: u64 = 0;
+        let mut bot_sum: u64 = 0;
+        for y in 22..36usize {
+            for x in 36..170usize {
+                top_sum += pixels[(y * 640 + x) * 4 + 2] as u64;
+            }
+        }
+        for y in 36..50usize {
+            for x in 36..170usize {
+                bot_sum += pixels[(y * 640 + x) * 4 + 2] as u64;
+            }
+        }
+        assert!(top_sum > 20_000, "HUD glyphs did not render bright pixels (top_sum={top_sum})");
+        assert!(
+            top_sum > bot_sum,
+            "HUD glyphs appear vertically inverted (top_sum={top_sum}, bot_sum={bot_sum})"
+        );
+    }
+}

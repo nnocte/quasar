@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/protocol", "crates/api", "crates/media", "crates/stream", "crates/app", "crates/awdl-helper"]
+exclude = ["crates/rtc-turn"]
+
+[patch.crates-io]
+rtc-turn = { path = "crates/rtc-turn" }
+
+[workspace.package]
+edition = "2021"
+version = "0.2.0"
+license = "GPL-3.0-only"
+repository = "https://github.com/nnocte/quasar"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

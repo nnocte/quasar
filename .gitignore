@@ -1,0 +1,37 @@
+# Build & packaging
+target/
+*.app/
+*.dSYM/
+*.zip
+*.sha256
+*.dmg
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Logs, local runtime state & secrets
+*.log
+session.json
+settings.json
+instance.lock
+.env
+.env.*
+*.pem
+*.p12
+*.key
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*~
+
+# Markdown (keep root README.md only)
+*.md
+*.MD
+!/README.md

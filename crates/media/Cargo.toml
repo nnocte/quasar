@@ -1,0 +1,18 @@
+[package]
+name = "quasar-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+libc = "0.2"
+opus = "0.4.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+foreign-types-shared = "0.3.1"
+metal = "0.33.0"
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"

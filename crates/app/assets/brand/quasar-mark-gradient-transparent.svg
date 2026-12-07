@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <mask id="q-cutout">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <path d="M 572 476 C 626 446, 686 456, 728 498 L 838 610 C 796 632, 756 628, 722 594 L 636 508 C 614 486, 594 476, 572 476 Z" fill="#000000" stroke="#000000" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+    <linearGradient id="mark-grad" gradientUnits="userSpaceOnUse" x1="210" y1="760" x2="800" y2="230">
+      <stop offset="0%" stop-color="#FF8C1A"/>
+      <stop offset="50%" stop-color="#E02814"/>
+      <stop offset="100%" stop-color="#7A0720"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <circle cx="580" cy="402" r="164" fill="none" stroke="url(#mark-grad)" stroke-width="68" mask="url(#q-cutout)"/>
+    <line x1="502" y1="474" x2="388" y2="588" stroke="url(#mark-grad)" stroke-width="68" stroke-linecap="round"/>
+    <line x1="328" y1="498" x2="214" y2="612" stroke="url(#mark-grad)" stroke-width="68" stroke-linecap="round"/>
+    <line x1="478" y1="648" x2="364" y2="762" stroke="url(#mark-grad)" stroke-width="68" stroke-linecap="round"/>
+    <path d="M 572 476 C 626 446, 686 456, 728 498 L 838 610 C 796 632, 756 628, 722 594 L 636 508 C 614 486, 594 476, 572 476 Z" fill="url(#mark-grad)"/>
+  </g>
+</svg>

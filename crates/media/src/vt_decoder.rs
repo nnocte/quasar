@@ -1,0 +1,557 @@
+use crate::ffi::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub pixel_buffer: CVPixelBufferRef,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub decoded_at: Instant,
+}
+
+unsafe impl Send for DecodedFrame {}
+
+pub fn release_frame(frame: &DecodedFrame) {
+    release(frame.pixel_buffer.cast());
+}
+
+pub struct FrameSlot {
+    inner: std::sync::Mutex<Option<DecodedFrame>>,
+    notify: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    wake_pending: AtomicBool,
+    has_pending: AtomicBool,
+    pub decoded: AtomicU64,
+    pub dropped_stale: AtomicU64,
+    pub decode_errors: AtomicU64,
+    pub force_reset: AtomicBool,
+}
+
+impl FrameSlot {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(None),
+            notify: std::sync::Mutex::new(None),
+            wake_pending: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
+            decoded: AtomicU64::new(0),
+            dropped_stale: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+            force_reset: AtomicBool::new(false),
+        })
+    }
+
+    pub fn store_frame(&self, frame: DecodedFrame) {
+        self.store(frame)
+    }
+
+    fn store(&self, frame: DecodedFrame) {
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        let replaced = {
+            let mut slot = self.inner.lock().unwrap();
+            let old = slot.replace(frame);
+            self.has_pending.store(true, Ordering::SeqCst);
+            old
+        };
+        if let Some(old) = replaced {
+            release_frame(&old);
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.wake_pending.swap(true, Ordering::SeqCst) {
+            let cb = self.notify.lock().unwrap().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+
+    pub fn set_notify(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.notify.lock().unwrap() = Some(cb);
+    }
+
+    pub fn take_latest(&self) -> Option<DecodedFrame> {
+        self.wake_pending.store(false, Ordering::SeqCst);
+        if !self.has_pending.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut slot = self.inner.lock().unwrap();
+        let frame = slot.take();
+        self.has_pending.store(false, Ordering::Release);
+        frame
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecKind {
+    H264,
+    Hevc,
+    Av1,
+}
+
+#[derive(Debug)]
+pub enum VtError {
+    FormatDescription(OSStatus),
+    SessionCreate(OSStatus),
+    SampleBuffer(OSStatus),
+    Decode(OSStatus),
+    MissingParameterSets(&'static str),
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for VtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VtError::FormatDescription(s) => write!(f, "CMVideoFormatDescriptionCreate failed ({s})"),
+            VtError::SessionCreate(s) => write!(f, "VTDecompressionSessionCreate failed ({s})"),
+            VtError::SampleBuffer(s) => write!(f, "CMSampleBufferCreate failed ({s})"),
+            VtError::Decode(s) => write!(f, "VTDecompressionSessionDecodeFrame failed ({s})"),
+            VtError::MissingParameterSets(k) => write!(f, "missing {k} parameter set"),
+            VtError::Unsupported(m) => write!(f, "unsupported: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for VtError {}
+
+impl VtError {
+    pub fn is_session_fatal(&self) -> bool {
+        matches!(
+            self,
+            VtError::Decode(
+                VT_INVALID_SESSION_ERR
+                    | VT_VIDEO_DECODER_MALFUNCTION_ERR
+                    | VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR
+                    | VT_VIDEO_DECODER_REMOVED_ERR
+            )
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::depacketize::build_av1c_record;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    struct CallbackContext {
+        slot: Arc<FrameSlot>,
+    }
+
+    unsafe extern "C" fn decode_output_callback(
+        context: *mut c_void,
+        _reserved: *mut c_void,
+        status: OSStatus,
+        _info_flags: u32,
+        image_buffer: CVPixelBufferRef,
+        _pts: CMTime,
+        _dur: CMTime,
+    ) {
+        if context.is_null() {
+            return;
+        }
+        let ctx = &*(context.cast::<CallbackContext>());
+        if status != OK || image_buffer.is_null() {
+            ctx.slot.decode_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let width = CVPixelBufferGetWidth(image_buffer) as u32;
+        let height = CVPixelBufferGetHeight(image_buffer) as u32;
+        let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
+        ctx.slot.store(DecodedFrame {
+            pixel_buffer: retain(image_buffer.cast()).cast_mut(),
+            width,
+            height,
+            pixel_format,
+            decoded_at: Instant::now(),
+        });
+    }
+
+    pub struct VtDecoder {
+        session: VTDecompressionSessionRef,
+        format_desc: CMFormatDescriptionRef,
+        context: Box<CallbackContext>,
+        pub slot: Arc<FrameSlot>,
+        pub codec: CodecKind,
+        frame_counter: i64,
+        _callback_record: Box<VTDecompressionOutputCallbackStruct>,
+    }
+
+    unsafe impl Send for VtDecoder {}
+
+    fn pixel_buffer_attributes() -> CFDictionaryRef {
+        unsafe {
+            let fmt_key = cf_string("PixelFormatType");
+            let f0 = cf_number_u32(PIXEL_FORMAT_NV12_VIDEO);
+            let f1 = cf_number_u32(PIXEL_FORMAT_NV12_FULL);
+            let f2 = cf_number_u32(PIXEL_FORMAT_P010_VIDEO);
+            let f3 = cf_number_u32(PIXEL_FORMAT_P010_FULL);
+            let fmt_arr = make_array(&[f0, f1, f2, f3]);
+            let iosurf_key = cf_string("IOSurfaceProperties");
+            let iosurf_val = empty_dict();
+            let metal_key = cf_string("MetalCompatibility");
+            let pairs: [(CFStringRef, CFTypeRef); 3] = [
+                (fmt_key, fmt_arr),
+                (iosurf_key, iosurf_val),
+                (metal_key, kCFBooleanTrue),
+            ];
+            let dict = make_dict(&pairs);
+            release(fmt_key);
+            release(f0);
+            release(f1);
+            release(f2);
+            release(f3);
+            release(fmt_arr);
+            release(iosurf_key);
+            release(iosurf_val);
+            release(metal_key);
+            dict
+        }
+    }
+
+    fn decoder_specification() -> CFDictionaryRef {
+        unsafe {
+            let hw_key = cf_string("EnableHardwareAcceleratedVideoDecoder");
+            let pairs: [(CFStringRef, CFTypeRef); 1] = [(hw_key, kCFBooleanTrue)];
+            let dict = make_dict(&pairs);
+            release(hw_key);
+            dict
+        }
+    }
+
+    fn format_desc_h264(sps: &[u8], pps: &[u8]) -> Result<CMFormatDescriptionRef, VtError> {
+        let pointers: [*const u8; 2] = [sps.as_ptr(), pps.as_ptr()];
+        let sizes: [usize; 2] = [sps.len(), pps.len()];
+        let mut desc: CMFormatDescriptionRef = ptr::null_mut();
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                K_CF_ALLOCATOR_DEFAULT,
+                2,
+                pointers.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                &mut desc,
+            )
+        };
+        if status != OK || desc.is_null() {
+            Err(VtError::FormatDescription(status))
+        } else {
+            Ok(desc)
+        }
+    }
+
+    fn format_desc_hevc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<CMFormatDescriptionRef, VtError> {
+        let pointers: [*const u8; 3] = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+        let sizes: [usize; 3] = [vps.len(), sps.len(), pps.len()];
+        let mut desc: CMFormatDescriptionRef = ptr::null_mut();
+        let extensions = empty_dict();
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                K_CF_ALLOCATOR_DEFAULT,
+                3,
+                pointers.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                extensions,
+                &mut desc,
+            )
+        };
+        release(extensions);
+        if status != OK || desc.is_null() {
+            Err(VtError::FormatDescription(status))
+        } else {
+            Ok(desc)
+        }
+    }
+
+    fn format_desc_av1(sequence_header_obu: &[u8]) -> Result<CMFormatDescriptionRef, VtError> {
+        let (record, info) = build_av1c_record(sequence_header_obu)
+            .ok_or(VtError::Unsupported("invalid AV1 sequence header OBU"))?;
+
+        let codec_type = u32::from_be_bytes(*b"av01");
+        let mut desc: CMFormatDescriptionRef = ptr::null_mut();
+        let (atoms_key, av1c_key, atoms, dict, data) = unsafe {
+            let key = cf_string("SampleDescriptionExtensionAtoms");
+            let atom_name = cf_string("av1C");
+            let data = CFDataCreate(K_CF_ALLOCATOR_DEFAULT, record.as_ptr(), record.len() as isize);
+            let atoms = make_dict(&[(atom_name, data)]);
+            let ext = make_dict(&[(key, atoms.cast())]);
+            (key, atom_name, atoms, ext, data)
+        };
+        let status = unsafe {
+            CMVideoFormatDescriptionCreate(
+                K_CF_ALLOCATOR_DEFAULT,
+                codec_type,
+                info.width.max(16) as i32,
+                info.height.max(16) as i32,
+                dict,
+                &mut desc,
+            )
+        };
+        release(dict);
+        release(atoms);
+        release(atoms_key);
+        release(av1c_key);
+        release(data);
+        if status != OK || desc.is_null() {
+            Err(VtError::FormatDescription(status))
+        } else {
+            Ok(desc)
+        }
+    }
+
+    impl VtDecoder {
+        pub fn new_h264(sps: &[u8], pps: &[u8], slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            let desc = format_desc_h264(sps, pps)?;
+            Self::create(desc, CodecKind::H264, slot)
+        }
+
+        pub fn new_hevc(vps: &[u8], sps: &[u8], pps: &[u8], slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            let desc = format_desc_hevc(vps, sps, pps)?;
+            Self::create(desc, CodecKind::Hevc, slot)
+        }
+
+        pub fn new_av1(sequence_header_obu: &[u8], slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            let desc = format_desc_av1(sequence_header_obu)?;
+            Self::create(desc, CodecKind::Av1, slot)
+        }
+
+        pub fn supports_hevc() -> bool {
+            unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"hvc1")) }
+        }
+
+        pub fn supports_av1() -> bool {
+            unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) }
+        }
+
+        fn create(format_desc: CMFormatDescriptionRef, codec: CodecKind, slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            let mut context = Box::new(CallbackContext { slot: slot.clone() });
+            let ctx_ptr: *mut c_void = (&mut *context as *mut CallbackContext).cast::<c_void>();
+            let callback_struct = Box::new(VTDecompressionOutputCallbackStruct {
+                callback: decode_output_callback,
+                context: ctx_ptr,
+            });
+            let spec = decoder_specification();
+            let attrs = pixel_buffer_attributes();
+            let mut session: VTDecompressionSessionRef = ptr::null_mut();
+            let status = unsafe {
+                VTDecompressionSessionCreate(
+                    K_CF_ALLOCATOR_DEFAULT,
+                    format_desc,
+                    spec,
+                    attrs,
+                    &*callback_struct,
+                    &mut session,
+                )
+            };
+            release(spec);
+            release(attrs);
+            if status != OK || session.is_null() {
+                release(format_desc.cast());
+                return Err(VtError::SessionCreate(status));
+            }
+            unsafe {
+                let _ = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            }
+            Ok(Self {
+                session,
+                format_desc,
+                context,
+                slot,
+                codec,
+                frame_counter: 0,
+                _callback_record: callback_struct,
+            })
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            let d = unsafe { CMVideoFormatDescriptionGetDimensions(self.format_desc) };
+            (d.width.max(0) as u32, d.height.max(0) as u32)
+        }
+
+        pub fn decode(&mut self, sample_data: &[u8]) -> Result<(), VtError> {
+            self.frame_counter += 1;
+            self.decode_with_pts(sample_data, self.frame_counter * 1500)
+        }
+
+        pub fn decode_with_pts(&mut self, sample_data: &[u8], pts_90k: i64) -> Result<(), VtError> {
+            if sample_data.is_empty() {
+                return Ok(());
+            }
+            with_autorelease_pool(|| {
+                let sample = make_sample_buffer(sample_data, self.format_desc, pts_90k)?;
+                let mut info_flags: u32 = 0;
+                let status = unsafe {
+                    VTDecompressionSessionDecodeFrame(
+                        self.session,
+                        sample,
+                        VT_DECODE_ASYNC,
+                        ptr::null_mut(),
+                        &mut info_flags,
+                    )
+                };
+                release(sample.cast());
+                if status != OK {
+                    self.slot.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(VtError::Decode(status));
+                }
+                Ok(())
+            })
+        }
+
+        pub fn wait_for_pending(&mut self) {
+            unsafe {
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            }
+        }
+    }
+
+    impl Drop for VtDecoder {
+        fn drop(&mut self) {
+            unsafe {
+                VTDecompressionSessionInvalidate(self.session);
+            }
+            release(self.session.cast());
+            release(self.format_desc.cast());
+            let _ = &mut self.context;
+        }
+    }
+
+    fn make_sample_buffer(data: &[u8], desc: CMFormatDescriptionRef, pts_value: i64) -> Result<CMSampleBufferRef, VtError> {
+        unsafe {
+            let mut block: CMBlockBufferRef = ptr::null_mut();
+            let status = CMBlockBufferCreateWithMemoryBlock(
+                K_CF_ALLOCATOR_DEFAULT,
+                ptr::null_mut(),
+                data.len(),
+                K_CF_ALLOCATOR_DEFAULT,
+                ptr::null(),
+                0,
+                data.len(),
+                1,
+                &mut block,
+            );
+            if status != OK || block.is_null() {
+                return Err(VtError::SampleBuffer(status));
+            }
+            let status = CMBlockBufferReplaceDataBytes(data.as_ptr(), block, 0, data.len());
+            if status != OK {
+                release(block.cast());
+                return Err(VtError::SampleBuffer(status));
+            }
+            let timing = CMSampleTimingInfo {
+                decode_timestamp: CMTime::invalid(),
+                presentation_timestamp: CMTime::make(pts_value, 90000),
+                duration: CMTime::invalid(),
+            };
+            let sizes: [usize; 1] = [data.len()];
+            let mut sample: CMSampleBufferRef = ptr::null_mut();
+            let status = CMSampleBufferCreateReady(
+                K_CF_ALLOCATOR_DEFAULT,
+                block,
+                desc,
+                1,
+                1,
+                ptr::addr_of!(timing),
+                1,
+                sizes.as_ptr(),
+                &mut sample,
+            );
+            release(block.cast());
+            if status != OK || sample.is_null() {
+                Err(VtError::SampleBuffer(status))
+            } else {
+                Ok(sample)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::*;
+
+    pub struct VtDecoder {
+        pub slot: Arc<FrameSlot>,
+        pub codec: CodecKind,
+    }
+
+    impl VtDecoder {
+        pub fn new_h264(_sps: &[u8], _pps: &[u8], _slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            Err(VtError::Unsupported("VideoToolbox requires macOS"))
+        }
+
+        pub fn new_hevc(_vps: &[u8], _sps: &[u8], _pps: &[u8], _slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            Err(VtError::Unsupported("VideoToolbox requires macOS"))
+        }
+
+        pub fn new_av1(_sequence_header_obu: &[u8], _slot: Arc<FrameSlot>) -> Result<Self, VtError> {
+            Err(VtError::Unsupported("VideoToolbox requires macOS"))
+        }
+
+        pub fn supports_hevc() -> bool {
+            false
+        }
+
+        pub fn supports_av1() -> bool {
+            false
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (0, 0)
+        }
+
+        pub fn decode(&mut self, _sample_data: &[u8]) -> Result<(), VtError> {
+            Err(VtError::Unsupported("VideoToolbox requires macOS"))
+        }
+
+        pub fn decode_with_pts(&mut self, _sample_data: &[u8], _pts_90k: i64) -> Result<(), VtError> {
+            Err(VtError::Unsupported("VideoToolbox requires macOS"))
+        }
+
+        pub fn wait_for_pending(&mut self) {}
+    }
+}
+
+pub use imp::VtDecoder;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn frame_slot_coalesces_wakeups_until_taken() {
+        let slot = FrameSlot::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w2 = wakes.clone();
+        slot.set_notify(Arc::new(move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        for _ in 0..5 {
+            slot.store_frame(DecodedFrame {
+                pixel_buffer: ptr::null_mut(),
+                width: 1920,
+                height: 1080,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: Instant::now(),
+            });
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 4);
+
+        assert!(slot.take_latest().is_some());
+        slot.store_frame(DecodedFrame {
+            pixel_buffer: ptr::null_mut(),
+            width: 1920,
+            height: 1080,
+            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+            decoded_at: Instant::now(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+}
