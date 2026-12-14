@@ -31,6 +31,9 @@ pub struct FrameSlot {
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     vsync_mode: AtomicBool,
     vsync_late_latch: AtomicBool,
+    occluded: AtomicBool,
+    focused: AtomicBool,
+    has_notify: AtomicBool,
     wake_pending: AtomicBool,
     has_pending: AtomicBool,
     pub decoded: AtomicU64,
@@ -53,6 +56,9 @@ impl FrameSlot {
             notify: Mutex::new(None),
             vsync_mode: AtomicBool::new(false),
             vsync_late_latch: AtomicBool::new(false),
+            occluded: AtomicBool::new(false),
+            focused: AtomicBool::new(true),
+            has_notify: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             has_pending: AtomicBool::new(false),
             decoded: AtomicU64::new(0),
@@ -62,6 +68,29 @@ impl FrameSlot {
             fatal_error: AtomicBool::new(false),
             force_reset: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_occluded(&self, occluded: bool) {
+        let prev = self.occluded.swap(occluded, Ordering::AcqRel);
+        if prev != occluded && !occluded {
+            self.condvar.notify_all();
+        }
+    }
+
+    pub fn is_occluded(&self) -> bool {
+        self.occluded.load(Ordering::Acquire)
+    }
+
+    pub fn set_focused(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Release);
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused.load(Ordering::Acquire)
+    }
+
+    pub fn wake_all(&self) {
+        self.condvar.notify_all();
     }
 
     pub fn set_vsync_mode(&self, enabled: bool) {
@@ -111,23 +140,37 @@ impl FrameSlot {
     fn store(&self, frame: DecodedFrame) {
         self.decoded.fetch_add(1, Ordering::Relaxed);
         self.consecutive_errors.store(0, Ordering::Relaxed);
+        let occluded = self.occluded.load(Ordering::Acquire);
         if self.vsync_mode.load(Ordering::Acquire) {
-            let dropped = {
+            let late_latch = self.vsync_late_latch.load(Ordering::Relaxed);
+            let mut stale_a: Option<DecodedFrame> = None;
+            let mut stale_b: Option<DecodedFrame> = None;
+            {
                 let mut inner = self.inner.lock().unwrap();
-                inner.vsync_pushed = inner.vsync_pushed.saturating_add(1);
-                let old = if inner.vsync_queue.len() >= 2 {
-                    inner.vsync_queue.pop_front()
+                if occluded {
+                    // WHY: keep only the newest decoded buffer while off-screen so VT pool stays healthy and resume is instant.
+                    stale_a = inner.vsync_queue.pop_front();
+                    stale_b = inner.vsync_queue.pop_front();
+                    inner.vsync_queue.push_back(frame);
+                    inner.vsync_pushed = 0;
                 } else {
-                    None
-                };
-                inner.vsync_queue.push_back(frame);
-                old
-            };
-            if let Some(old) = dropped {
-                release_frame(&old);
-                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                    inner.vsync_pushed = inner.vsync_pushed.saturating_add(1);
+                    if inner.vsync_queue.len() >= 2 {
+                        stale_a = inner.vsync_queue.pop_front();
+                    }
+                    inner.vsync_queue.push_back(frame);
+                }
             }
-            if !self.vsync_late_latch.load(Ordering::Relaxed) {
+            if let Some(old) = stale_a {
+                release_frame(&old);
+                if !occluded && !late_latch && self.focused.load(Ordering::Relaxed) {
+                    self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if let Some(old) = stale_b {
+                release_frame(&old);
+            }
+            if !occluded && !late_latch {
                 self.condvar.notify_one();
             }
             return;
@@ -140,9 +183,15 @@ impl FrameSlot {
         };
         if let Some(old) = replaced {
             release_frame(&old);
-            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            if !occluded && self.focused.load(Ordering::Relaxed) {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        if !self.wake_pending.swap(true, Ordering::SeqCst) {
+        if occluded {
+            return;
+        }
+        self.condvar.notify_one();
+        if self.has_notify.load(Ordering::Relaxed) && !self.wake_pending.swap(true, Ordering::SeqCst) {
             let cb = self.notify.lock().unwrap().clone();
             if let Some(cb) = cb {
                 cb();
@@ -152,6 +201,7 @@ impl FrameSlot {
 
     pub fn set_notify(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.notify.lock().unwrap() = Some(cb);
+        self.has_notify.store(true, Ordering::Release);
     }
 
     pub fn take_latest(&self) -> Option<DecodedFrame> {
@@ -163,6 +213,31 @@ impl FrameSlot {
         let frame = inner.latest.take();
         self.has_pending.store(false, Ordering::Release);
         frame
+    }
+
+    pub fn take_latest_if_visible(&self) -> Option<DecodedFrame> {
+        if self.occluded.load(Ordering::Acquire) {
+            return None;
+        }
+        self.take_latest()
+    }
+
+    pub fn wait_take_latest(&self, stop: &AtomicBool) -> Option<DecodedFrame> {
+        let mut guard = self.inner.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if !self.occluded.load(Ordering::Acquire) {
+                if let Some(frame) = guard.latest.take() {
+                    self.has_pending.store(false, Ordering::Release);
+                    self.wake_pending.store(false, Ordering::Relaxed);
+                    return Some(frame);
+                }
+            }
+            let (next, _) = self.condvar.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+            guard = next;
+        }
     }
 
         pub fn take_for_vsync(
@@ -233,7 +308,10 @@ impl FrameSlot {
             for old in to_release {
                 release_frame(&old);
             }
-            self.dropped_stale.fetch_add(count, Ordering::Relaxed);
+            // WHY: high-rate late-latching (e.g. 120 FPS on 60 Hz) intentionally picks the newest frame rather than dropping.
+            if !late_latch && !self.occluded.load(Ordering::Acquire) && self.focused.load(Ordering::Relaxed) {
+                self.dropped_stale.fetch_add(count, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -780,5 +858,26 @@ mod tests {
         assert_eq!(f2.expect("trimmed newest frame").width, 2560);
         assert_eq!(rem2, 0);
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn occluded_slot_keeps_newest_frame_without_counting_drops() {
+        let slot = FrameSlot::new();
+        slot.set_occluded(true);
+        for w in [1280u32, 1920, 2560] {
+            slot.store_frame(DecodedFrame {
+                pixel_buffer: ptr::null_mut(),
+                width: w,
+                height: 1600,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: Instant::now(),
+            });
+        }
+        assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 0);
+        assert!(slot.take_latest_if_visible().is_none());
+
+        slot.set_occluded(false);
+        let latest = slot.take_latest_if_visible().expect("newest frame on resume");
+        assert_eq!(latest.width, 2560);
     }
 }

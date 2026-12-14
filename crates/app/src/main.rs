@@ -9,8 +9,8 @@ mod updater;
 mod widgets;
 
 use quasar_media::audio::AudioDeviceInfo;
-use quasar_media::metal_renderer::{ColorAdjust, MetalRenderer, VsyncPresenter};
-use quasar_media::vt_decoder::{release_frame, FrameSlot};
+use quasar_media::metal_renderer::{ColorAdjust, ImmediatePresenter, MetalRenderer, VsyncPresenter};
+use quasar_media::vt_decoder::FrameSlot;
 use quasar_protocol::input::{cursor_missed, keyboard_connected, mouse_connected};
 use quasar_protocol::stream_options::{
     clamp_bitrate_mbps, QualityPreset, MAX_STREAM_BITRATE_MBPS, MIN_STREAM_BITRATE_MBPS,
@@ -842,6 +842,26 @@ fn window_ns_window_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
 }
 
 #[cfg(target_os = "macos")]
+fn window_is_occluded(window: &Window) -> bool {
+    use objc2_app_kit::{NSView, NSWindowOcclusionState};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    window
+        .window_handle()
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+                content_view
+                    .window()
+                    .map(|w| !w.occlusionState().contains(NSWindowOcclusionState::Visible))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
 fn screen_max_refresh_hz(window: &Window) -> f32 {
     use objc2_app_kit::{NSScreen, NSView};
     use objc2_foundation::MainThreadMarker;
@@ -957,44 +977,52 @@ fn install_fullscreen_presentation_hook(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_game_presentation_options(active: bool) {
+fn apply_game_presentation_options(active: bool) -> bool {
     use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
     use objc2_foundation::MainThreadMarker;
 
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else { return false };
     let app = NSApplication::sharedApplication(mtm);
     if !active {
         if !app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
             app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+            return true;
         }
-        return;
+        return false;
     }
     if app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
         app.setPresentationOptions(game_presentation_options(true));
     }
+    true
 }
 
 #[cfg(target_os = "macos")]
 fn enter_stream_fullscreen(window: &Window) -> bool {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+
     install_fullscreen_presentation_hook(window);
     STREAM_FULLSCREEN_GAME_OPTS.store(true, Ordering::Release);
     if window.fullscreen().is_some() {
         apply_game_presentation_options(true);
         return true;
     }
-    // WHY: native macOS Fullscreen Space keeps Direct-to-Display scanout and Game Mode while our hook locks HideDock + HideMenuBar.
+    // WHY: macOS drops HideDock/HideMenuBar from currentSystemPresentationOptions unless applied BEFORE toggleFullScreen.
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).setPresentationOptions(game_presentation_options(false));
+    }
     let monitor = window.current_monitor();
     window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
     true
 }
 
 #[cfg(target_os = "macos")]
-fn exit_stream_fullscreen(window: &Window) {
+fn exit_stream_fullscreen(window: &Window) -> bool {
     STREAM_FULLSCREEN_GAME_OPTS.store(false, Ordering::Release);
     if window.fullscreen().is_some() {
         window.set_fullscreen(None);
     }
-    apply_game_presentation_options(false);
+    apply_game_presentation_options(false)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1003,12 +1031,19 @@ fn window_ns_window_ptr(_window: &Window) -> Option<*mut std::ffi::c_void> {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn window_is_occluded(_window: &Window) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
 fn screen_max_refresh_hz(_window: &Window) -> f32 {
     60.0
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_game_presentation_options(_active: bool) {}
+fn apply_game_presentation_options(_active: bool) -> bool {
+    true
+}
 
 #[cfg(not(target_os = "macos"))]
 fn enter_stream_fullscreen(window: &Window) -> bool {
@@ -1018,13 +1053,13 @@ fn enter_stream_fullscreen(window: &Window) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn exit_stream_fullscreen(window: &Window) {
+fn exit_stream_fullscreen(window: &Window) -> bool {
     window.set_fullscreen(None);
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
-    FrameReady,
     CursorChanged,
     UiDirty,
 }
@@ -2382,8 +2417,10 @@ mod platform_view {
             inactivity_backdrop.addSubview(&inactivity_card);
 
             let reason = NSString::from_str("Quasar low-latency real-time game stream");
-            let activity_token = NSProcessInfo::processInfo()
-                .beginActivityWithOptions_reason(NSActivityOptions::UserInteractive, &reason);
+            let activity_token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                NSActivityOptions::UserInteractive | NSActivityOptions::IdleDisplaySleepDisabled,
+                &reason,
+            );
 
             let layout_state = OverlayLayoutState {
                 session_label_w: measured_sid_w,
@@ -3326,21 +3363,21 @@ struct SurfaceState {
 }
 
 enum StreamPresenter {
-    Immediate(Box<MetalRenderer>),
+    Immediate(ImmediatePresenter),
     Vsync(VsyncPresenter),
 }
 
 impl StreamPresenter {
     fn set_hud_scale(&mut self, scale: f32) {
         match self {
-            StreamPresenter::Immediate(r) => r.set_hud_scale(scale),
+            StreamPresenter::Immediate(p) => p.set_hud_scale(scale),
             StreamPresenter::Vsync(v) => v.set_hud_scale(scale),
         }
     }
 
     fn set_hud_text(&mut self, text: Option<&str>) {
         match self {
-            StreamPresenter::Immediate(r) => r.set_hud_text(text),
+            StreamPresenter::Immediate(p) => p.set_hud_text(text),
             StreamPresenter::Vsync(v) => v.set_hud_text(text),
         }
     }
@@ -3353,14 +3390,14 @@ impl StreamPresenter {
 
     fn stream_dims(&self) -> Option<(u32, u32)> {
         match self {
-            StreamPresenter::Immediate(_) => None,
+            StreamPresenter::Immediate(p) => p.stream_dims(),
             StreamPresenter::Vsync(v) => v.stream_dims(),
         }
     }
 
     fn present_ms(&self) -> Option<f64> {
         match self {
-            StreamPresenter::Immediate(_) => None,
+            StreamPresenter::Immediate(p) => p.present_ms(),
             StreamPresenter::Vsync(v) => v.present_ms(),
         }
     }
@@ -3368,7 +3405,7 @@ impl StreamPresenter {
 
 struct StreamingUi {
     parts: state::StreamParts,
-    // WHY: presenter drops before platform_view so the VSync display-link thread joins before detaching CAMetalLayer.
+    // WHY: presenter drops before platform_view so the render thread joins before detaching CAMetalLayer.
     presenter: StreamPresenter,
     platform_view: PlatformStreamView,
     fullscreen_active: bool,
@@ -3399,10 +3436,7 @@ struct StreamingUi {
     copy_feedback_until: Option<Instant>,
     inactivity_overlay_visible: bool,
     last_inactivity_secs: Option<u64>,
-    present_ms: Option<f64>,
     stream_dims: (u32, u32),
-    present_error_logged: bool,
-    present_logged: bool,
     gamepad: Option<input::GamepadThread>,
     kb_mouse: input::KeyboardMouseState,
     last_physical: (f64, f64),
@@ -3410,7 +3444,7 @@ struct StreamingUi {
     mouse_activated: bool,
     cursor_locked: bool,
     window_focused: bool,
-    adjust: ColorAdjust,
+    window_occluded: bool,
     sense: f32,
     last_cursor_gen: u64,
     cursor_name_applied: Option<String>,
@@ -3496,6 +3530,7 @@ struct App {
     smoke_enabled: bool,
     smoke_started: bool,
     last_control_flow_until: Option<Instant>,
+    restore_presentation_opts_pending: bool,
     _instance_lock: std::fs::File,
     _runtime: tokio::runtime::Runtime,
 }
@@ -3556,6 +3591,7 @@ impl App {
         self.bg_pause.store(true, Ordering::Release);
         self.next_ui_repaint = None;
         self.last_control_flow_until = None;
+        self.restore_presentation_opts_pending = false;
         self.ui_state.capturing_keybind = None;
         let Some(window) = self.window.clone() else { return };
         let initial_snap = parts.stats.snapshot();
@@ -3636,16 +3672,13 @@ impl App {
         parts.input.send_event(mouse_connected(false, false, false));
         parts.input.send_event(keyboard_connected());
         if let Some(proxy) = self.proxy.clone() {
-            let proxy_cursor = proxy.clone();
             *parts.cursor_notify.lock().unwrap() = Some(Arc::new(move || {
-                let _ = proxy_cursor.send_event(UserEvent::CursorChanged);
+                let _ = proxy.send_event(UserEvent::CursorChanged);
             }));
-            if !settings.vsync {
-                parts.slot.set_notify(Arc::new(move || {
-                    let _ = proxy.send_event(UserEvent::FrameReady);
-                }));
-            }
         }
+        let initially_occluded = window_is_occluded(&window);
+        parts.slot.set_occluded(initially_occluded);
+        parts.slot.set_focused(true);
         let presenter = if settings.vsync {
             StreamPresenter::Vsync(VsyncPresenter::start_for_window(
                 renderer,
@@ -3656,7 +3689,12 @@ impl App {
                 window_ns_window_ptr(&window),
             ))
         } else {
-            StreamPresenter::Immediate(Box::new(renderer))
+            StreamPresenter::Immediate(ImmediatePresenter::start(
+                renderer,
+                parts.slot.clone(),
+                adjust,
+                scale as f32,
+            ))
         };
         let gamepad = input::spawn_gamepad_thread(
             parts.input.clone(),
@@ -3700,10 +3738,7 @@ impl App {
             copy_feedback_until: None,
             inactivity_overlay_visible: false,
             last_inactivity_secs: None,
-            present_ms: None,
             stream_dims: (1920, 1080),
-            present_error_logged: false,
-            present_logged: false,
             gamepad: Some(gamepad),
             kb_mouse: input::KeyboardMouseState::new(),
             last_physical: (phys.width as f64 / 2.0, phys.height as f64 / 2.0),
@@ -3711,7 +3746,7 @@ impl App {
             mouse_activated: false,
             cursor_locked: false,
             window_focused: true,
-            adjust,
+            window_occluded: initially_occluded,
             sense,
             last_cursor_gen: 0,
             cursor_name_applied: None,
@@ -3720,13 +3755,12 @@ impl App {
             window_phys_size: (phys.width.max(1), phys.height.max(1)),
             window_scale: scale,
         });
-        // WHY: paint the first decoded frame immediately so leaving the launch splash never flashes black.
-        self.present_pending_frame();
     }
 
     fn stop_streaming(&mut self, mode: StopMode) {
         let Some(mut streaming) = self.streaming.take() else { return };
         self.last_control_flow_until = None;
+        streaming.parts.slot.set_occluded(false);
         *streaming.parts.cursor_notify.lock().unwrap() = None;
         if let Some(window) = &self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -3739,7 +3773,7 @@ impl App {
         }
         drop(streaming);
         if let Some(window) = &self.window {
-            exit_stream_fullscreen(window);
+            self.restore_presentation_opts_pending = !exit_stream_fullscreen(window);
             window.request_redraw();
         }
         self.bg_pause.store(false, Ordering::Release);
@@ -4140,53 +4174,6 @@ impl App {
         }
     }
 
-    fn present_pending_frame(&mut self) {
-        let Some(st) = self.streaming.as_mut() else { return };
-        let StreamPresenter::Immediate(renderer) = &mut st.presenter else {
-            return;
-        };
-        let Some(mut frame) = st.parts.slot.take_latest() else { return };
-        let adjust = st.adjust;
-        let slot = &st.parts.slot;
-        match renderer.present_to_layer_with_refresh(&mut frame, adjust, || slot.take_latest()) {
-            Ok((true, refreshed)) => {
-                if refreshed {
-                    slot.dropped_stale.fetch_add(1, Ordering::Relaxed);
-                }
-                if frame.width > 0 && frame.height > 0 {
-                    st.stream_dims = (frame.width, frame.height);
-                }
-                if !st.present_logged {
-                    st.present_logged = true;
-                    log::info!(
-                        "[present] first frame presented {}x{} pf={:#x}",
-                        frame.width,
-                        frame.height,
-                        frame.pixel_format
-                    );
-                }
-                let ms = frame.decoded_at.elapsed().as_secs_f64() * 1000.0;
-                st.present_ms = Some(match st.present_ms {
-                    Some(prev) => prev * 0.8 + ms * 0.2,
-                    None => ms,
-                });
-            }
-            Ok((false, _)) => {
-                if !st.present_error_logged {
-                    st.present_error_logged = true;
-                    log::info!("[present] no drawable available");
-                }
-            }
-            Err(e) => {
-                if !st.present_error_logged {
-                    st.present_error_logged = true;
-                    log::info!("[present] error: {e}");
-                }
-            }
-        }
-        release_frame(&frame);
-    }
-
     fn sync_cursor_grab_and_shape(&mut self, event_loop: &ActiveEventLoop, force: bool) {
         let (cur_gen, visible, focused, was_locked, overlay_active, unchanged) = {
             let Some(st) = &self.streaming else { return };
@@ -4309,6 +4296,15 @@ impl App {
     }
 
     fn check_stream_health(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            let occ = window_is_occluded(window);
+            if let Some(st) = self.streaming.as_mut() {
+                if st.window_occluded != occ {
+                    st.window_occluded = occ;
+                    st.parts.slot.set_occluded(occ);
+                }
+            }
+        }
         let stats = {
             let Some(streaming) = &self.streaming else { return };
             streaming.parts.stats.snapshot()
@@ -4432,7 +4428,7 @@ impl App {
             return;
         }
         let dropped = streaming.parts.slot.dropped_stale.load(Ordering::Relaxed);
-        let present_ms = streaming.presenter.present_ms().or(streaming.present_ms);
+        let present_ms = streaming.presenter.present_ms();
         let text = format_hud_text(&stats, &streaming.hud_metrics, present_ms, dropped);
         streaming.presenter.set_hud_text(Some(&text));
     }
@@ -4596,10 +4592,16 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(true) => {
+                if self.restore_presentation_opts_pending && apply_game_presentation_options(false) {
+                    self.restore_presentation_opts_pending = false;
+                }
                 let _ = self.cmd_tx.send(Command::RefreshAwdlStatus);
                 window.request_redraw();
             }
             WindowEvent::Resized(size) => {
+                if self.restore_presentation_opts_pending && apply_game_presentation_options(false) {
+                    self.restore_presentation_opts_pending = false;
+                }
                 if let Some(s) = self.surface.as_mut() {
                     s.size = (size.width, size.height);
                     s.config.width = size.width.max(1);
@@ -4639,11 +4641,6 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::FrameReady => {
-                if self.is_streaming() {
-                    self.present_pending_frame();
-                }
-            }
             UserEvent::CursorChanged => {
                 if self.is_streaming() {
                     self.sync_cursor_grab_and_shape(event_loop, false);
@@ -4700,7 +4697,6 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         if self.is_streaming() {
-            self.present_pending_frame();
             self.sync_cursor_grab_and_shape(event_loop, false);
             let now = Instant::now();
             let health_due = self
@@ -4737,6 +4733,9 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
+        if self.restore_presentation_opts_pending && apply_game_presentation_options(false) {
+            self.restore_presentation_opts_pending = false;
+        }
         let parts = self.shared.lock().unwrap().stream_parts.take();
         if let Some(parts) = parts {
             self.start_streaming(parts);
@@ -5107,15 +5106,27 @@ impl App {
                     }
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(st) = self.streaming.as_mut() {
+                    st.window_occluded = occluded;
+                    st.parts.slot.set_occluded(occluded);
+                }
+            }
             WindowEvent::Focused(focused) => {
                 if let Some(st) = self.streaming.as_mut() {
                     st.window_focused = focused;
+                    st.parts.slot.set_focused(focused);
                     if focused {
+                        st.window_occluded = false;
+                        st.parts.slot.set_occluded(false);
                         if st.fullscreen_active {
                             apply_game_presentation_options(true);
                         }
                         st.parts.slot.force_reset.store(true, Ordering::Relaxed);
                     } else {
+                        let occ = window_is_occluded(&window);
+                        st.window_occluded = occ;
+                        st.parts.slot.set_occluded(occ);
                         st.kb_mouse.release_all(&st.parts.input);
                     }
                 }
@@ -5320,6 +5331,7 @@ fn main() {
         smoke_enabled: std::env::var_os("QUASAR_SMOKE_STREAM").is_some(),
         smoke_started: false,
         last_control_flow_until: None,
+        restore_presentation_opts_pending: false,
         _instance_lock: instance_lock,
         _runtime: runtime,
     };

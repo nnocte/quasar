@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "quasar"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "block2 0.6.2",
  "egui",
@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-api"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -3760,7 +3760,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-awdl-helper"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-media"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "core-foundation 0.10.1",
  "cpal",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-protocol"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-stream"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

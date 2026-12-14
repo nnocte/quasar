@@ -1045,7 +1045,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         }
 
         fn present_on_metal_link(&mut self, link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) || self.slot.is_occluded() {
                 return;
             }
             let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
@@ -1085,7 +1085,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         }
 
         fn present_on_ca_link(&mut self, link: &CADisplayLink) {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) || self.slot.is_occluded() {
                 return;
             }
             let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
@@ -1343,6 +1343,9 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if state.stop.load(Ordering::Acquire) {
                 break;
             }
+            if state.slot.is_occluded() {
+                continue;
+            }
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = now_ca + period_s * 0.78;
             let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts) else {
@@ -1550,6 +1553,138 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             self.slot.set_vsync_mode(false);
         }
     }
+
+    // === Dedicated-Thread Immediate (VSync OFF) Presenter ===
+
+    pub struct ImmediatePresenter {
+        slot: Arc<FrameSlot>,
+        shared: Arc<VsyncShared>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ImmediatePresenter {
+        pub fn start(
+            mut renderer: MetalRenderer,
+            slot: Arc<FrameSlot>,
+            adjust: ColorAdjust,
+            initial_scale: f32,
+        ) -> Self {
+            slot.set_vsync_mode(false);
+            let shared = Arc::new(VsyncShared::new(initial_scale, 60.0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let slot_bg = slot.clone();
+            let shared_bg = shared.clone();
+            let stop_bg = stop.clone();
+
+            // WHY: off-main-thread immediate presentation keeps 1000 Hz input free of next_drawable waits and prevents AppKit bursts from dropping 120 FPS frames.
+            let handle = std::thread::Builder::new()
+                .name("present-imm".into())
+                .spawn(move || {
+                    crate::promote_current_thread_interactive();
+                    let mut applied_hud_gen = 0u64;
+                    let mut present_ms_ema: Option<f64> = None;
+                    let mut present_error_logged = false;
+
+                    while let Some(mut frame) = slot_bg.wait_take_latest(&stop_bg) {
+                        if stop_bg.load(Ordering::Acquire) {
+                            release_frame(&frame);
+                            break;
+                        }
+                        let scale = f32::from_bits(shared_bg.hud_scale_bits.load(Ordering::Acquire));
+                        renderer.set_hud_scale(scale);
+                        let hud_gen = shared_bg.hud_gen.load(Ordering::Acquire);
+                        if hud_gen != applied_hud_gen {
+                            applied_hud_gen = hud_gen;
+                            let text = shared_bg.hud_text.lock().unwrap().clone();
+                            renderer.set_hud_text(text.as_deref());
+                        }
+                        match renderer.present_to_layer_with_refresh(&mut frame, adjust, || {
+                            slot_bg.take_latest_if_visible()
+                        }) {
+                            Ok((true, refreshed)) => {
+                                if refreshed && !slot_bg.is_occluded() && slot_bg.is_focused() {
+                                    slot_bg.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if frame.width > 0 && frame.height > 0 {
+                                    let packed = ((frame.width as u64) << 32) | (frame.height as u64);
+                                    shared_bg.stream_dims.store(packed, Ordering::Release);
+                                }
+                                if !shared_bg.present_logged.swap(true, Ordering::AcqRel) {
+                                    eprintln!(
+                                        "[present] first frame presented {}x{} pf={:#x}",
+                                        frame.width, frame.height, frame.pixel_format
+                                    );
+                                }
+                                let ms = frame.decoded_at.elapsed().as_secs_f64() * 1000.0;
+                                let ema = match present_ms_ema {
+                                    Some(prev) => prev * 0.8 + ms * 0.2,
+                                    None => ms,
+                                };
+                                present_ms_ema = Some(ema);
+                                shared_bg.present_ms_bits.store(ema.to_bits(), Ordering::Release);
+                            }
+                            Ok((false, _)) => {
+                                if !present_error_logged {
+                                    present_error_logged = true;
+                                    eprintln!("[present] no drawable available");
+                                }
+                            }
+                            Err(e) => {
+                                if !present_error_logged {
+                                    present_error_logged = true;
+                                    eprintln!("[present] error: {e}");
+                                }
+                            }
+                        }
+                        release_frame(&frame);
+                    }
+                })
+                .ok();
+
+            Self {
+                slot,
+                shared,
+                stop,
+                handle,
+            }
+        }
+
+        pub fn set_hud_scale(&self, scale: f32) {
+            if scale.is_finite() && scale > 0.25 {
+                self.shared
+                    .hud_scale_bits
+                    .store(scale.clamp(1.0, 4.0).to_bits(), Ordering::Release);
+            }
+        }
+
+        pub fn set_hud_text(&self, text: Option<&str>) {
+            *self.shared.hud_text.lock().unwrap() = text.filter(|s| !s.is_empty()).map(str::to_string);
+            self.shared.hud_gen.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn stream_dims(&self) -> Option<(u32, u32)> {
+            let packed = self.shared.stream_dims.load(Ordering::Acquire);
+            let w = (packed >> 32) as u32;
+            let h = (packed & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        }
+
+        pub fn present_ms(&self) -> Option<f64> {
+            let v = f64::from_bits(self.shared.present_ms_bits.load(Ordering::Acquire));
+            if v.is_finite() { Some(v) } else { None }
+        }
+    }
+
+    impl Drop for ImmediatePresenter {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.slot.wake_all();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1646,9 +1781,34 @@ mod imp {
             None
         }
     }
+
+    pub struct ImmediatePresenter;
+
+    impl ImmediatePresenter {
+        pub fn start(
+            _renderer: MetalRenderer,
+            _slot: std::sync::Arc<crate::vt_decoder::FrameSlot>,
+            _adjust: ColorAdjust,
+            _initial_scale: f32,
+        ) -> Self {
+            Self
+        }
+
+        pub fn set_hud_scale(&self, _scale: f32) {}
+
+        pub fn set_hud_text(&self, _text: Option<&str>) {}
+
+        pub fn stream_dims(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        pub fn present_ms(&self) -> Option<f64> {
+            None
+        }
+    }
 }
 
-pub use imp::{MetalRenderer, VsyncPresenter};
+pub use imp::{ImmediatePresenter, MetalRenderer, VsyncPresenter};
 
 #[cfg(test)]
 mod tests {
@@ -1714,6 +1874,26 @@ mod tests {
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(1),
             "VsyncPresenter drop took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn immediate_presenter_starts_updates_and_stops_cleanly() {
+        let renderer = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame = renderer.make_test_frame(320, 180).expect("test frame");
+        slot.store_frame(frame);
+        let presenter = ImmediatePresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0);
+        presenter.set_hud_scale(2.0);
+        presenter.set_hud_text(Some("120 fps"));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "ImmediatePresenter drop took too long: {:?}",
             t0.elapsed()
         );
     }
