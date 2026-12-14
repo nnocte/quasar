@@ -3495,6 +3495,9 @@ impl App {
             false
         };
         window.set_ime_allowed(false);
+        if let Some(egui_state) = self.egui_state.as_mut() {
+            egui_state.set_allow_ime(false);
+        }
 
         let mut renderer = match MetalRenderer::new_with_vsync(settings.vsync) {
             Ok(r) => r,

@@ -4646,7 +4646,7 @@ mod tests {
         for needle in [
             "SETTINGS",
             "Quasar",
-            "v0.2.0",
+            concat!("v", env!("CARGO_PKG_VERSION")),
             "© 2026 Nocte (nocte.dev)",
             "GitHub",
             "Check for Updates",

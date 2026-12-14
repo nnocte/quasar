@@ -878,8 +878,8 @@ impl DecodeQueue {
         if guard.closed {
             return;
         }
-        guard.items.clear();
-        guard.items.push_back(DecodeWork::ForceReset);
+        // WHY: push_front without clearing avoids dropping mid-GOP P-frames when focus reset is skipped on a healthy decoder.
+        guard.items.push_front(DecodeWork::ForceReset);
         drop(guard);
         self.ready.notify_one();
     }
@@ -2784,5 +2784,27 @@ mod tests {
         assert!(kf_rx.try_recv().is_err(), "P-frame after recovery IDR must not stay locked out");
         assert!(matches!(q.pop(), DecodeWork::Frame { pts: 101, is_keyframe: true, .. }));
         assert!(matches!(q.pop(), DecodeWork::Frame { pts: 102, is_keyframe: false, .. }));
+    }
+
+    #[test]
+    fn decode_queue_push_reset_preserves_queued_frames() {
+        let q = DecodeQueue::new();
+        let (kf_tx, _kf_rx) = mpsc::channel::<&'static str>(8);
+        q.mark_decoder_ready();
+        q.push_frame(
+            DecodeWork::Frame {
+                data: vec![1],
+                pts: 10,
+                is_keyframe: false,
+                params_gen: 1,
+                params: None,
+            },
+            false,
+            false,
+            &kf_tx,
+        );
+        q.push_reset();
+        assert!(matches!(q.pop(), DecodeWork::ForceReset));
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 10, .. }));
     }
 }

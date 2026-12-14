@@ -444,7 +444,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(3);
+            layer.set_maximum_drawable_count(if vsync { 3 } else { 2 });
 
             Ok(Self {
                 device,
