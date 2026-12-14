@@ -1116,7 +1116,7 @@ mod platform_view {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2_app_kit::{
-        NSApplication, NSAutoresizingMaskOptions, NSColor, NSFont, NSImage, NSImageView, NSRequestUserAttentionType,
+        NSApplication, NSColor, NSFont, NSImage, NSImageView, NSRequestUserAttentionType,
         NSTextAlignment, NSTextField, NSView,
     };
     use objc2_foundation::{MainThreadMarker, NSActivityOptions, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
@@ -1650,8 +1650,11 @@ mod platform_view {
     }
 
     pub struct PlatformStreamView {
-        stream_view: Retained<NSView>,
-        hidden_wgpu_layers: Vec<Retained<CALayer>>,
+        content_view: Retained<NSView>,
+        overlay_stream_host: Retained<NSView>,
+        overlay_mode_active: bool,
+        saved_root_layer: Option<Retained<CALayer>>,
+        saved_has_shadow: bool,
         session_backdrop: Retained<NSView>,
         session_card: Retained<NSView>,
         session_title: Retained<NSTextField>,
@@ -1762,39 +1765,37 @@ mod platform_view {
             let RawWindowHandle::AppKit(appkit_handle) = window_handle.as_raw() else {
                 panic!("expected AppKit window handle on macOS");
             };
-            let content_view: &NSView = unsafe { &*(appkit_handle.ns_view.as_ptr().cast::<NSView>()) };
+            let content_view_ref: &NSView = unsafe { &*(appkit_handle.ns_view.as_ptr().cast::<NSView>()) };
+            let content_view: Retained<NSView> =
+                unsafe { Retained::retain(appkit_handle.ns_view.as_ptr().cast::<NSView>()) }
+                    .expect("retain contentView");
+            let saved_root_layer = content_view_ref.layer();
+            let saved_has_shadow = content_view_ref
+                .window()
+                .map(|w| {
+                    let prev = w.hasShadow();
+                    w.setOpaque(true);
+                    w.setHasShadow(false);
+                    prev
+                })
+                .unwrap_or(true);
 
-            // WHY: hide wgpu/egui sublayers during streaming so WindowServer stays in Direct-to-Display scanout.
-            let mut hidden_wgpu_layers: Vec<Retained<CALayer>> = Vec::new();
-            if let Some(root) = content_view.layer() {
-                if let Some(subs) = unsafe { root.sublayers() } {
-                    for sub in subs.iter() {
-                        if !sub.isHidden() {
-                            sub.setHidden(true);
-                            hidden_wgpu_layers.push(sub);
-                        }
-                    }
-                }
-            }
-
-            let view = NSView::new(mtm);
+            // WHY: hosting CAMetalLayer directly as contentView's root layer (0 subviews) enables Apple Silicon Direct-to-Display scanout (~6-11 ms lower latency).
             let layer_retained: Retained<CALayer> =
                 unsafe { Retained::from_raw(layer_ptr as *mut CALayer) }.expect("CAMetalLayer");
-            let frame: NSRect = content_view.bounds();
+            let frame: NSRect = content_view_ref.bounds();
             let scale = window.scale_factor();
             let phys = window.inner_size();
-            view.setLayer(Some(&layer_retained));
-            view.setWantsLayer(true);
             Self::with_disabled_ca_actions(|| {
+                content_view.setLayer(Some(&layer_retained));
+                content_view.setWantsLayer(true);
                 layer_retained.setFrame(frame);
                 layer_retained.setContentsScale(scale);
-                view.setFrame(frame);
                 Self::apply_drawable_size(layer_ptr, phys.width, phys.height);
             });
-            view.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
-            content_view.addSubview(&view);
+
+            let overlay_stream_host = NSView::new(mtm);
+            overlay_stream_host.setFrame(frame);
 
             let white = NSColor::colorWithSRGBRed_green_blue_alpha(0.969, 0.961, 0.957, 1.0);
             let dark_fg = NSColor::colorWithSRGBRed_green_blue_alpha(0.063, 0.039, 0.035, 1.0);
@@ -2468,8 +2469,11 @@ mod platform_view {
             };
             let layout = OverlayLayout::compute(frame.size.width, frame.size.height, layout_state);
             let mut this = Self {
-                stream_view: view,
-                hidden_wgpu_layers,
+                content_view,
+                overlay_stream_host,
+                overlay_mode_active: false,
+                saved_root_layer,
+                saved_has_shadow,
                 session_backdrop,
                 session_card,
                 session_title,
@@ -2835,13 +2839,46 @@ mod platform_view {
             }
         }
 
+        fn set_overlay_host_mode(&mut self, active: bool) {
+            if self.overlay_mode_active == active {
+                return;
+            }
+            let bounds = self.content_view.bounds();
+            quasar_media::ffi::retain(self.layer_ptr as *const _);
+            let layer_ret: Retained<CALayer> =
+                unsafe { Retained::from_raw(self.layer_ptr as *mut CALayer) }.expect("CAMetalLayer");
+            let scale = layer_ret.contentsScale();
+            if active {
+                // WHY: AppKit skips layer-backed subview trees on layer-hosting views, so temporarily wrap CAMetalLayer in a subview only while an overlay is open.
+                self.content_view.setLayer(None);
+                self.content_view.setWantsLayer(false);
+                self.content_view.setWantsLayer(true);
+                self.overlay_stream_host.setFrame(bounds);
+                self.overlay_stream_host.setLayer(Some(&layer_ret));
+                self.overlay_stream_host.setWantsLayer(true);
+                self.content_view.addSubview(&self.overlay_stream_host);
+                layer_ret.setFrame(bounds);
+                layer_ret.setContentsScale(scale);
+            } else {
+                self.overlay_stream_host.removeFromSuperview();
+                self.overlay_stream_host.setLayer(None);
+                self.content_view.setLayer(Some(&layer_ret));
+                self.content_view.setWantsLayer(true);
+                layer_ret.setFrame(bounds);
+                layer_ret.setContentsScale(scale);
+            }
+            self.overlay_mode_active = active;
+        }
+
         pub fn resize(&mut self, phys_width: u32, phys_height: u32, scale: f64) {
             let lw = phys_width as f64 / scale.max(0.5);
             let lh = phys_height as f64 / scale.max(0.5);
             let logical = NSSize::new(lw, lh);
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), logical);
             Self::with_disabled_ca_actions(|| {
-                self.stream_view.setFrame(frame);
+                if self.overlay_mode_active {
+                    self.overlay_stream_host.setFrame(frame);
+                }
                 let layer_obj: &AnyObject = unsafe { &*(self.layer_ptr as *mut AnyObject) };
                 unsafe {
                     let _: () = msg_send![layer_obj, setFrame: frame];
@@ -3153,10 +3190,9 @@ mod platform_view {
             autoreleasepool(|_| {
                 Self::with_disabled_ca_actions(|| {
                     if visible {
+                        self.set_overlay_host_mode(true);
                         if unsafe { self.session_backdrop.superview() }.is_none() {
-                            if let Some(parent) = unsafe { self.stream_view.superview() } {
-                                parent.addSubview(&self.session_backdrop);
-                            }
+                            self.content_view.addSubview(&self.session_backdrop);
                         }
                         self.session_backdrop.setHidden(false);
                     } else {
@@ -3164,6 +3200,9 @@ mod platform_view {
                         self.session_backdrop.removeFromSuperview();
                         if let Some(prev) = self.last_session_hover.take() {
                             self.apply_session_action_hover(prev, false);
+                        }
+                        if unsafe { self.inactivity_backdrop.superview() }.is_none() {
+                            self.set_overlay_host_mode(false);
                         }
                     }
                 });
@@ -3242,10 +3281,9 @@ mod platform_view {
             autoreleasepool(|_| {
                 Self::with_disabled_ca_actions(|| match remaining_secs {
                     Some(secs) => {
+                        self.set_overlay_host_mode(true);
                         if unsafe { self.inactivity_backdrop.superview() }.is_none() {
-                            if let Some(parent) = unsafe { self.stream_view.superview() } {
-                                parent.addSubview(&self.inactivity_backdrop);
-                            }
+                            self.content_view.addSubview(&self.inactivity_backdrop);
                         }
                         let msg = format!("Closing in {secs}s");
                         self.inactivity_countdown.setStringValue(&NSString::from_str(&msg));
@@ -3260,6 +3298,9 @@ mod platform_view {
                                 InactivityOverlayAction::EndSession => 1,
                             };
                             self.inactivity_btns[idx].set_hovered(false);
+                        }
+                        if unsafe { self.session_backdrop.superview() }.is_none() {
+                            self.set_overlay_host_mode(false);
                         }
                     }
                 });
@@ -3306,10 +3347,17 @@ mod platform_view {
             }
             self.session_backdrop.removeFromSuperview();
             self.inactivity_backdrop.removeFromSuperview();
-            self.stream_view.removeFromSuperview();
+            self.overlay_stream_host.removeFromSuperview();
             Self::with_disabled_ca_actions(|| {
-                for layer in &self.hidden_wgpu_layers {
-                    layer.setHidden(false);
+                self.overlay_stream_host.setLayer(None);
+                let bounds = self.content_view.bounds();
+                self.content_view.setLayer(self.saved_root_layer.as_deref());
+                self.content_view.setWantsLayer(true);
+                if let Some(root) = &self.saved_root_layer {
+                    root.setFrame(bounds);
+                }
+                if let Some(w) = self.content_view.window() {
+                    w.setHasShadow(self.saved_has_shadow);
                 }
             });
         }
