@@ -977,6 +977,17 @@ fn install_fullscreen_presentation_hook(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
+const K_UI_MODE_NORMAL: u32 = 0;
+#[cfg(target_os = "macos")]
+const K_UI_MODE_ALL_HIDDEN: u32 = 3;
+
+#[cfg(target_os = "macos")]
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn SetSystemUIMode(in_mode: u32, in_options: u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
 fn apply_game_presentation_options(active: bool) -> bool {
     use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
     use objc2_foundation::MainThreadMarker;
@@ -985,15 +996,38 @@ fn apply_game_presentation_options(active: bool) -> bool {
     let app = NSApplication::sharedApplication(mtm);
     if !active {
         if !app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
+            unsafe {
+                let _ = SetSystemUIMode(K_UI_MODE_NORMAL, 0);
+            }
             app.setPresentationOptions(NSApplicationPresentationOptions::Default);
             return true;
         }
         return false;
     }
-    if app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
-        app.setPresentationOptions(game_presentation_options(true));
+    // WHY: AppKit clears LaunchServices UIPresentationMode on Alt-Tab activation and ignores NSApp.setPresentationOptions once FullScreen is active; SetSystemUIMode restores Dock-hidden mode (UI mode 2).
+    unsafe {
+        let _ = SetSystemUIMode(K_UI_MODE_ALL_HIDDEN, 0);
     }
+    let has_fs = app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen);
+    app.setPresentationOptions(game_presentation_options(has_fs));
     true
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_game_presentation_options_active() {
+    use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        return;
+    }
+    let required = NSApplicationPresentationOptions::HideDock
+        | NSApplicationPresentationOptions::HideMenuBar;
+    if !app.currentSystemPresentationOptions().contains(required) {
+        apply_game_presentation_options(true);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1008,6 +1042,9 @@ fn enter_stream_fullscreen(window: &Window) -> bool {
         return true;
     }
     // WHY: macOS drops HideDock/HideMenuBar from currentSystemPresentationOptions unless applied BEFORE toggleFullScreen.
+    unsafe {
+        let _ = SetSystemUIMode(K_UI_MODE_ALL_HIDDEN, 0);
+    }
     if let Some(mtm) = MainThreadMarker::new() {
         NSApplication::sharedApplication(mtm).setPresentationOptions(game_presentation_options(false));
     }
@@ -1044,6 +1081,9 @@ fn screen_max_refresh_hz(_window: &Window) -> f32 {
 fn apply_game_presentation_options(_active: bool) -> bool {
     true
 }
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_game_presentation_options_active() {}
 
 #[cfg(not(target_os = "macos"))]
 fn enter_stream_fullscreen(window: &Window) -> bool {
@@ -4298,11 +4338,16 @@ impl App {
     fn check_stream_health(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.window {
             let occ = window_is_occluded(window);
+            let mut verify_pres = false;
             if let Some(st) = self.streaming.as_mut() {
                 if st.window_occluded != occ {
                     st.window_occluded = occ;
                     st.parts.slot.set_occluded(occ);
                 }
+                verify_pres = st.fullscreen_active && st.window_focused && !occ;
+            }
+            if verify_pres {
+                ensure_game_presentation_options_active();
             }
         }
         let stats = {
@@ -4733,8 +4778,13 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
-        if self.restore_presentation_opts_pending && apply_game_presentation_options(false) {
-            self.restore_presentation_opts_pending = false;
+        if self.restore_presentation_opts_pending {
+            if apply_game_presentation_options(false) {
+                self.restore_presentation_opts_pending = false;
+            } else {
+                let retry = Instant::now() + Duration::from_millis(100);
+                self.next_ui_repaint = Some(self.next_ui_repaint.map_or(retry, |d| d.min(retry)));
+            }
         }
         let parts = self.shared.lock().unwrap().stream_parts.take();
         if let Some(parts) = parts {
@@ -4765,6 +4815,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.is_streaming() {
             self.stop_streaming(StopMode::Detach);
         }
+        apply_game_presentation_options(false);
+        state::SettingsFile::save_latest_from_shared(&self.shared);
         let _ = self.cmd_tx.send(Command::QrCancel);
         let _ = self.cmd_tx.send(Command::ShutdownAwdl);
         // WHY: brief grace window lets the worker send XPC "enable" before process exit.
@@ -5107,9 +5159,14 @@ impl App {
                 }
             }
             WindowEvent::Occluded(occluded) => {
+                let mut verify_pres = false;
                 if let Some(st) = self.streaming.as_mut() {
                     st.window_occluded = occluded;
                     st.parts.slot.set_occluded(occluded);
+                    verify_pres = !occluded && st.fullscreen_active && st.window_focused;
+                }
+                if verify_pres {
+                    ensure_game_presentation_options_active();
                 }
             }
             WindowEvent::Focused(focused) => {

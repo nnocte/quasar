@@ -155,11 +155,16 @@ pub fn draw(
         Phase::Streaming => {}
     }
 
-    if g.settings_dirty_from_ui {
-        if let Some(s) = g.settings.as_ref() {
-            s.save();
-        }
+    let save_after = if g.settings_dirty_from_ui {
         g.settings_dirty_from_ui = false;
+        true
+    } else {
+        false
+    };
+    drop(g);
+    if save_after {
+        // WHY: save after releasing shared lock to preserve strict SETTINGS_SAVE_LOCK -> shared lock order.
+        SettingsFile::save_latest_from_shared(shared);
     }
 }
 

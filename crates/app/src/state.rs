@@ -1249,14 +1249,10 @@ impl SettingsFile {
             s.show_hud = v;
         }
         if let Some(v) = map.get("hud_metrics") {
-            if let Ok(hm) = serde_json::from_value::<HudMetrics>(v.clone()) {
-                s.hud_metrics = hm;
-            }
+            s.hud_metrics = parse_hud_metrics_lenient(v);
         }
         if let Some(v) = map.get("keybinds") {
-            if let Ok(kb) = serde_json::from_value::<Keybinds>(v.clone()) {
-                s.keybinds = kb;
-            }
+            s.keybinds = parse_keybinds_lenient(v);
         }
         if let Some(v) = map.get("auto_prevent_inactivity").and_then(|v| v.as_bool()) {
             s.auto_prevent_inactivity = v;
@@ -1284,7 +1280,7 @@ impl SettingsFile {
         for p in Self::candidate_paths() {
             if let Ok(text) = std::fs::read_to_string(&p) {
                 if let Some(loaded) = Self::parse_lenient(&text) {
-                    if p != canonical && !canonical.exists() {
+                    if p != canonical {
                         loaded.save();
                     }
                     return loaded;
@@ -1294,20 +1290,40 @@ impl SettingsFile {
         Self::default()
     }
 
-    pub fn save(&self) {
+    fn save_to_path_unlocked(&self, path: &std::path::Path) {
         if let Ok(text) = serde_json::to_string_pretty(&SettingsJson::from_file(self)) {
-            let path = Self::path();
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
                 let bak = path.with_extension("json.bak");
                 let bak_tmp = path.with_extension("json.bak.tmp");
                 if std::fs::write(&bak_tmp, &text).is_ok() {
                     let _ = std::fs::rename(&bak_tmp, &bak);
                 }
             }
+        }
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) {
+        let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_to_path_unlocked(path);
+    }
+
+    pub fn save(&self) {
+        self.save_to_path(&Self::path());
+    }
+
+    pub fn save_latest_from_shared(shared: &Arc<Mutex<Shared>>) {
+        // WHY: serialize disk writes and read the newest snapshot under SETTINGS_SAVE_LOCK so rapid HUD toggles cannot overwrite each other out of order.
+        let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = shared
+            .lock()
+            .ok()
+            .and_then(|g| g.settings.clone());
+        if let Some(sf) = latest {
+            sf.save_to_path_unlocked(&Self::path());
         }
     }
 
@@ -1346,6 +1362,62 @@ impl SettingsFile {
             saturation: j.saturation,
         }
     }
+}
+
+static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn parse_hud_metrics_lenient(v: &serde_json::Value) -> HudMetrics {
+    let mut hm = HudMetrics::default();
+    let Some(obj) = v.as_object() else { return hm };
+    if let Some(b) = obj.get("resolution").and_then(|v| v.as_bool()) {
+        hm.resolution = b;
+    }
+    if let Some(b) = obj.get("codec").and_then(|v| v.as_bool()) {
+        hm.codec = b;
+    }
+    if let Some(b) = obj.get("bitrate").and_then(|v| v.as_bool()) {
+        hm.bitrate = b;
+    }
+    if let Some(b) = obj.get("decoded_fps").and_then(|v| v.as_bool()) {
+        hm.decoded_fps = b;
+    }
+    if let Some(b) = obj.get("received_fps").and_then(|v| v.as_bool()) {
+        hm.received_fps = b;
+    }
+    if let Some(b) = obj.get("packet_loss").and_then(|v| v.as_bool()) {
+        hm.packet_loss = b;
+    }
+    if let Some(b) = obj.get("ping").and_then(|v| v.as_bool()) {
+        hm.ping = b;
+    }
+    if let Some(b) = obj.get("input_rtt").and_then(|v| v.as_bool()) {
+        hm.input_rtt = b;
+    }
+    if let Some(b) = obj.get("present_ms").and_then(|v| v.as_bool()) {
+        hm.present_ms = b;
+    }
+    if let Some(b) = obj.get("dropped").and_then(|v| v.as_bool()) {
+        hm.dropped = b;
+    }
+    hm
+}
+
+fn parse_keybinds_lenient(v: &serde_json::Value) -> Keybinds {
+    let mut kb = Keybinds::default();
+    let Some(obj) = v.as_object() else { return kb };
+    if let Some(b) = obj.get("session_overlay").and_then(|v| serde_json::from_value::<Keybind>(v.clone()).ok()) {
+        kb.session_overlay = b;
+    }
+    if let Some(b) = obj.get("toggle_hud").and_then(|v| serde_json::from_value::<Keybind>(v.clone()).ok()) {
+        kb.toggle_hud = b;
+    }
+    if let Some(b) = obj.get("toggle_mic_mute").and_then(|v| serde_json::from_value::<Keybind>(v.clone()).ok()) {
+        kb.toggle_mic_mute = b;
+    }
+    if let Some(b) = obj.get("toggle_anti_idle").and_then(|v| serde_json::from_value::<Keybind>(v.clone()).ok()) {
+        kb.toggle_anti_idle = b;
+    }
+    kb
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2600,7 +2672,16 @@ pub fn spawn_worker(
                     }
                 }
                 Command::SaveSettings(sf) => {
-                    tokio::task::spawn_blocking(move || sf.save());
+                    let shared2 = shared.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let latest = shared2
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.settings.clone())
+                            .unwrap_or(*sf);
+                        latest.save_to_path_unlocked(&SettingsFile::path());
+                    });
                 }
                 Command::SetAutoDisableAwdl(enabled) => {
                     let mgr = awdl_mgr.clone();
@@ -2610,12 +2691,13 @@ pub fn spawn_worker(
                         let snap = tokio::task::spawn_blocking(move || mgr.set_suppress(enabled, true))
                             .await
                             .unwrap_or_default();
+                        let mut need_save = false;
                         {
                             let mut g = shared2.lock().unwrap();
                             if !snap.applied {
                                 if let Some(sf) = g.settings.as_mut() {
                                     sf.auto_disable_awdl = snap.suppressed;
-                                    sf.save();
+                                    need_save = true;
                                 }
                             }
                             if let Some(msg) = snap.message.clone() {
@@ -2626,6 +2708,13 @@ pub fn spawn_worker(
                                 };
                                 g.push_toast(kind, "Disable AWDL", Some(msg));
                             }
+                        }
+                        if need_save {
+                            let shared_save = shared2.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                SettingsFile::save_latest_from_shared(&shared_save);
+                            })
+                            .await;
                         }
                         wake2();
                     });
@@ -2748,7 +2837,12 @@ pub fn spawn_worker(
                         .await;
                         match res {
                             Ok(()) => {
-                                let _ = tokio::task::spawn_blocking(move || mgr2.stop_suppression()).await;
+                                let shared_save = shared2.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    SettingsFile::save_latest_from_shared(&shared_save);
+                                    mgr2.stop_suppression();
+                                })
+                                .await;
                                 {
                                     let mut g = shared2.lock().unwrap();
                                     g.update_state = UpdateState::Installing { version: ver };
@@ -3599,5 +3693,69 @@ mod tests {
         assert_eq!(sf2.resolution, ResolutionPreset::W1600);
         assert!(sf2.vsync);
         assert_eq!(sf2.max_framerate, 120);
+    }
+
+    #[test]
+    fn hud_metrics_lenient_recovery_preserves_hidden_flags() {
+        let partial_hud = r#"{
+            "show_hud": true,
+            "hud_metrics": {
+                "resolution": false,
+                "codec": false,
+                "bitrate": true,
+                "ping": "corrupt-future-type",
+                "dropped": false
+            }
+        }"#;
+        let sf = SettingsFile::parse_lenient(partial_hud).expect("hud lenient recovery");
+        assert!(sf.show_hud);
+        assert!(!sf.hud_metrics.resolution);
+        assert!(!sf.hud_metrics.codec);
+        assert!(sf.hud_metrics.bitrate);
+        assert!(sf.hud_metrics.ping);
+        assert!(!sf.hud_metrics.dropped);
+        assert!(sf.hud_metrics.decoded_fps);
+        assert!(sf.hud_metrics.present_ms);
+    }
+
+    #[test]
+    fn settings_concurrent_saves_never_corrupt_hud_metrics() {
+        let dir = std::env::temp_dir().join(format!("quasar-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let handles: Vec<_> = (0..12)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let sf = SettingsFile {
+                            max_bitrate_mbps: 25 + ((i + j) % 40) as u32,
+                            hud_metrics: HudMetrics {
+                                resolution: (i % 2) == 0,
+                                codec: false,
+                                dropped: false,
+                                ..HudMetrics::default()
+                            },
+                            ..SettingsFile::default()
+                        };
+                        sf.save_to_path(&p);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let main_txt = std::fs::read_to_string(&path).expect("settings.json readable");
+        let bak_txt = std::fs::read_to_string(path.with_extension("json.bak")).expect("settings.json.bak readable");
+        let loaded = SettingsFile::parse_lenient(&main_txt).expect("valid settings.json");
+        let loaded_bak = SettingsFile::parse_lenient(&bak_txt).expect("valid settings.json.bak");
+        assert!(!loaded.hud_metrics.codec);
+        assert!(!loaded.hud_metrics.dropped);
+        assert_eq!(loaded.hud_metrics, loaded_bak.hud_metrics);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
