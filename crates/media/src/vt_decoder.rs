@@ -533,6 +533,14 @@ mod imp {
             }
             unsafe {
                 let _ = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+                // WHY: pre-size output IOSurface pool to cover Metal retention + FrameSlot + in-flight decode at 120 FPS.
+                let min_pool = cf_number_i32(6);
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
+                    min_pool,
+                );
+                release(min_pool);
             }
             Ok(Self {
                 session,

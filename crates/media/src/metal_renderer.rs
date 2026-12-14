@@ -69,22 +69,22 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
     o.pos = float4(v.xy * u.quad_scale + u.quad_offset, 0.0, 1.0);
     return o;
 }
-fragment float4 fragment_main(VSOut in [[stage_in]],
-                              texture2d<float> yTex [[texture(0)]],
-                              texture2d<float> uvTex [[texture(1)]],
-                              sampler smp [[sampler(0)]],
-                              constant Uniforms& u [[buffer(1)]]) {
-    float y = yTex.sample(smp, in.uv).r;
-    float2 cbcr = uvTex.sample(smp, in.uv).rg - 0.5;
-    float3 yuv = float3(y, cbcr.x, cbcr.y);
-    float3 rgb;
-    rgb.x = dot(u.row0.xyz, yuv) + u.row0.w;
-    rgb.y = dot(u.row1.xyz, yuv) + u.row1.w;
-    rgb.z = dot(u.row2.xyz, yuv) + u.row2.w;
-    rgb = (rgb - 0.5) * u.misc.y + 0.5 + u.misc.x;
-    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    rgb = mix(float3(luma), rgb, u.misc.z);
-    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+fragment half4 fragment_main(VSOut in [[stage_in]],
+                             texture2d<half> yTex [[texture(0)]],
+                             texture2d<half> uvTex [[texture(1)]],
+                             sampler smp [[sampler(0)]],
+                             constant Uniforms& u [[buffer(1)]]) {
+    half y = yTex.sample(smp, in.uv).r;
+    half2 cbcr = uvTex.sample(smp, in.uv).rg - 0.5h;
+    half3 yuv = half3(y, cbcr.x, cbcr.y);
+    half3 rgb;
+    rgb.x = dot(half3(u.row0.xyz), yuv) + half(u.row0.w);
+    rgb.y = dot(half3(u.row1.xyz), yuv) + half(u.row1.w);
+    rgb.z = dot(half3(u.row2.xyz), yuv) + half(u.row2.w);
+    rgb = (rgb - 0.5h) * half(u.misc.y) + 0.5h + half(u.misc.x);
+    half luma = dot(rgb, half3(0.2126h, 0.7152h, 0.0722h));
+    rgb = mix(half3(luma), rgb, half(u.misc.z));
+    return half4(saturate(rgb), 1.0h);
 }
 
 struct HudUniforms {
@@ -638,7 +638,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 MTLLoadAction::Clear
             });
 
-            let command = self.queue.new_command_buffer();
+            let command = self.queue.new_command_buffer_with_unretained_references();
             let encoder = command.new_render_command_encoder(&self.render_pass);
             // WHY: clear texture immediately so the reusable descriptor never retains a drawable.
             attachment.set_texture(None);
@@ -898,6 +898,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     impl Drop for MetalRenderer {
         fn drop(&mut self) {
+            // WHY: drain in-flight unretained command buffers before freeing textures and cache.
+            let fence = self.queue.new_command_buffer();
+            fence.commit();
+            fence.wait_until_completed();
             for tex in self.retained_cv_textures.drain(..) {
                 release(tex.cast());
             }
@@ -911,11 +915,12 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     use crate::vt_decoder::FrameSlot;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, NSObject, ProtocolObject};
-    use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+    use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
+    use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
     use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
     use objc2_quartz_core::{
-        CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+        CADisplayLink, CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
+        CAMetalLayer,
     };
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -986,9 +991,9 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
             self.prev_target_ts = target_ts;
 
-            let margin = (self.refresh_interval_s * 0.28)
-                .clamp(0.0020, 0.0046)
-                .min(self.refresh_interval_s * 0.40);
+            let margin = (self.refresh_interval_s * 0.36)
+                .clamp(0.0028, 0.0060)
+                .min(self.refresh_interval_s * 0.42);
             let wait_s = (target_ts - margin - now_ca).max(0.0);
             let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
             let trim_min_age = if self.consecutive_depth2 >= 4 {
@@ -1078,6 +1083,118 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
             release_frame(&frame);
         }
+
+        fn present_on_ca_link(&mut self, link: &CADisplayLink) {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
+            if hz_gen != self.applied_hz_gen {
+                self.applied_hz_gen = hz_gen;
+                let pref = f32::from_bits(self.shared.preferred_hz_bits.load(Ordering::Acquire)).clamp(60.0, 360.0);
+                link.setPreferredFrameRateRange(CAFrameRateRange {
+                    minimum: 60.0f32.min(pref),
+                    maximum: pref,
+                    preferred: pref,
+                });
+            }
+
+            let now_ca = unsafe { CACurrentMediaTime() };
+            let target_ts = link.targetTimestamp();
+            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
+                return;
+            };
+            if self.stop.load(Ordering::Acquire) {
+                release_frame(&frame);
+                return;
+            }
+            self.sync_controls();
+            if let Some(drawable) = self.renderer.layer.next_drawable() {
+                let drawable_ptr = drawable as *const MetalDrawableRef;
+                match self
+                    .renderer
+                    .present_frame(&frame, unsafe { &*drawable_ptr }, self.adjust)
+                {
+                    Ok(()) => self.record_presented(&frame),
+                    Err(e) => {
+                        if !self.present_error_logged {
+                            self.present_error_logged = true;
+                            eprintln!("[present] vsync error: {e}");
+                        }
+                    }
+                }
+            }
+            release_frame(&frame);
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = Cell<*mut VsyncRenderState>]
+        struct CaDisplayLinkTarget;
+
+        impl CaDisplayLinkTarget {
+            #[unsafe(method(onTick:))]
+            fn on_tick(&self, link: &CADisplayLink) {
+                let state_ptr = self.ivars().get();
+                if state_ptr.is_null() {
+                    return;
+                }
+                with_autorelease_pool(|| {
+                    let state = unsafe { &mut *state_ptr };
+                    state.present_on_ca_link(link);
+                });
+            }
+        }
+    );
+
+    impl CaDisplayLinkTarget {
+        fn new(state_ptr: *mut VsyncRenderState) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Cell::new(state_ptr));
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn run_ca_display_link_loop(
+        state: Box<VsyncRenderState>,
+        link: Retained<CADisplayLink>,
+        target: Retained<CaDisplayLinkTarget>,
+        run_loop_slot: Arc<Mutex<Option<usize>>>,
+    ) {
+        with_autorelease_pool(|| {
+            let rl = unsafe { CFRunLoopGetCurrent() };
+            retain(rl.cast());
+            {
+                let mut guard = run_loop_slot.lock().unwrap();
+                if state.stop.load(Ordering::Acquire) {
+                    drop(guard);
+                    target.ivars().set(ptr::null_mut());
+                    link.invalidate();
+                    release(rl.cast());
+                    return;
+                }
+                *guard = Some(rl as usize);
+            }
+
+            let ns_rl = NSRunLoop::currentRunLoop();
+            unsafe {
+                link.addToRunLoop_forMode(&ns_rl, NSRunLoopCommonModes);
+                while !state.stop.load(Ordering::Acquire) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                }
+            }
+
+            {
+                let mut guard = run_loop_slot.lock().unwrap();
+                *guard = None;
+            }
+            target.ivars().set(ptr::null_mut());
+            link.invalidate();
+            drop(link);
+            drop(target);
+            release(rl.cast());
+        });
+        drop(state);
     }
 
     define_class!(
@@ -1227,7 +1344,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 break;
             }
             let now_ca = unsafe { CACurrentMediaTime() };
-            let target_ts = now_ca + period_s;
+            let target_ts = now_ca + period_s * 0.78;
             let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts) else {
                 continue;
             };
@@ -1279,13 +1396,24 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             initial_scale: f32,
             preferred_hz: f32,
         ) -> Self {
+            Self::start_for_window(renderer, slot, adjust, initial_scale, preferred_hz, None)
+        }
+
+        pub fn start_for_window(
+            renderer: MetalRenderer,
+            slot: Arc<FrameSlot>,
+            adjust: ColorAdjust,
+            initial_scale: f32,
+            preferred_hz: f32,
+            ns_window: Option<*mut c_void>,
+        ) -> Self {
             let hz = preferred_hz.clamp(60.0, 360.0);
             slot.set_vsync_mode(true);
             let shared = Arc::new(VsyncShared::new(initial_scale, hz));
             let stop = Arc::new(AtomicBool::new(false));
             let run_loop = Arc::new(Mutex::new(None));
 
-            let state = VsyncRenderState {
+            let mut state = Box::new(VsyncRenderState {
                 renderer,
                 slot: slot.clone(),
                 shared: shared.clone(),
@@ -1300,19 +1428,64 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 consecutive_depth2: 0,
                 present_ms_ema: None,
                 present_error_logged: false,
-            };
+            });
+
+            // WHY: NSWindow CADisplayLink + layer.nextDrawable avoids CAMetalDisplayLink's +1 VSync pipeline latency (~15-18 ms faster) while preserving ProMotion.
+            let ca_link_pair: Option<(usize, usize)> = ns_window
+                .filter(|p| !p.is_null())
+                .and_then(|win_ptr| {
+                    with_autorelease_pool(|| unsafe {
+                        let win: &AnyObject = &*(win_ptr.cast::<AnyObject>());
+                        let responds: bool = msg_send![win, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
+                        if !responds {
+                            return None;
+                        }
+                        let state_ptr: *mut VsyncRenderState = &mut *state;
+                        let target = CaDisplayLinkTarget::new(state_ptr);
+                        let link: Option<Retained<CADisplayLink>> =
+                            msg_send![win, displayLinkWithTarget: &*target, selector: sel!(onTick:)];
+                        let link = link?;
+                        link.setPreferredFrameRateRange(CAFrameRateRange {
+                            minimum: 60.0f32.min(hz),
+                            maximum: hz,
+                            preferred: hz,
+                        });
+                        Some((Retained::into_raw(link) as usize, Retained::into_raw(target) as usize))
+                    })
+                });
+
             let rl_slot = run_loop.clone();
-            let handle = std::thread::Builder::new()
-                .name("vsync-present".into())
-                .spawn(move || {
-                    crate::promote_current_thread_interactive();
-                    if AnyClass::get(c"CAMetalDisplayLink").is_some() {
-                        run_metal_display_link_loop(state, rl_slot, hz);
-                    } else {
-                        run_cv_display_link_loop(state);
+            let handle = match std::thread::Builder::new().name("vsync-present".into()).spawn(move || {
+                crate::promote_current_thread_interactive();
+                if let Some((link_raw, target_raw)) = ca_link_pair {
+                    let link = unsafe { Retained::from_raw(link_raw as *mut CADisplayLink) };
+                    let target = unsafe { Retained::from_raw(target_raw as *mut CaDisplayLinkTarget) };
+                    if let (Some(link), Some(target)) = (link, target) {
+                        run_ca_display_link_loop(state, link, target, rl_slot);
+                        return;
                     }
-                })
-                .ok();
+                }
+                if AnyClass::get(c"CAMetalDisplayLink").is_some() {
+                    run_metal_display_link_loop(*state, rl_slot, hz);
+                } else {
+                    run_cv_display_link_loop(*state);
+                }
+            }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    if let Some((link_raw, target_raw)) = ca_link_pair {
+                        unsafe {
+                            if let Some(target) = Retained::from_raw(target_raw as *mut CaDisplayLinkTarget) {
+                                target.ivars().set(ptr::null_mut());
+                            }
+                            if let Some(link) = Retained::from_raw(link_raw as *mut CADisplayLink) {
+                                link.invalidate();
+                            }
+                        }
+                    }
+                    None
+                }
+            };
 
             Self {
                 slot,
@@ -1444,6 +1617,17 @@ mod imp {
             _adjust: ColorAdjust,
             _initial_scale: f32,
             _preferred_hz: f32,
+        ) -> Self {
+            Self
+        }
+
+        pub fn start_for_window(
+            _renderer: MetalRenderer,
+            _slot: std::sync::Arc<crate::vt_decoder::FrameSlot>,
+            _adjust: ColorAdjust,
+            _initial_scale: f32,
+            _preferred_hz: f32,
+            _ns_window: Option<*mut c_void>,
         ) -> Self {
             Self
         }

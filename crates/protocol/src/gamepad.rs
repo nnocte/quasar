@@ -29,37 +29,20 @@ pub fn analog_axis_value(value: f32) -> i32 {
         .clamp(-MAX_AXIS, MAX_AXIS)
 }
 
-fn send_button(events: &mut Vec<OutboundEvent>, server_id: Option<u64>, button: usize, value: f32) {
-    if let Some(id) = server_id {
-        events.push(OutboundEvent::device_fast(
-            json!({
-                "type": "controller", "action": "button", "id": id, "button": button, "value": value,
-            }),
-            FastDeviceOp::ControllerButton { id, button, value },
-        ));
-    }
-}
-
-fn send_pad(events: &mut Vec<OutboundEvent>, server_id: Option<u64>, hat: u32) {
-    if let Some(id) = server_id {
-        events.push(OutboundEvent::device_fast(
-            json!({
-                "type": "controller", "action": "pad", "id": id, "hat": hat,
-            }),
-            FastDeviceOp::ControllerPad { id, hat },
-        ));
-    }
-}
-
-fn send_axis(events: &mut Vec<OutboundEvent>, server_id: Option<u64>, axis: usize, value: i32) {
-    if let Some(id) = server_id {
-        events.push(OutboundEvent::device_fast(
-            json!({
-                "type": "controller", "action": "axes", "id": id, "axes": axis, "value": value,
-            }),
-            FastDeviceOp::ControllerAxes { id, axes: axis, value },
-        ));
-    }
+fn op_to_outbound(op: FastDeviceOp) -> OutboundEvent {
+    let val = match op {
+        FastDeviceOp::ControllerButton { id, button, value } => json!({
+            "type": "controller", "action": "button", "id": id, "button": button, "value": value,
+        }),
+        FastDeviceOp::ControllerPad { id, hat } => json!({
+            "type": "controller", "action": "pad", "id": id, "hat": hat,
+        }),
+        FastDeviceOp::ControllerAxes { id, axes, value } => json!({
+            "type": "controller", "action": "axes", "id": id, "axes": axes, "value": value,
+        }),
+        _ => json!({}),
+    };
+    OutboundEvent::device_fast(val, op)
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -90,14 +73,16 @@ fn compute_hat(up: bool, down: bool, left: bool, right: bool) -> u32 {
     }
 }
 
-pub fn diff_pad(
+pub fn diff_pad_fast(
     state: &mut PadState,
     snap: &PadSnapshot,
     server_id: Option<u64>,
     is_f310: bool,
     iphone_axes_as_dpad: bool,
-) -> PadDiff {
-    let mut diff = PadDiff::default();
+    out: &mut Vec<FastDeviceOp>,
+) -> bool {
+    out.clear();
+    let mut combo_release = false;
     let btn = |pad: &PadSnapshot, i: usize| -> f32 { pad.buttons.get(i).copied().unwrap_or(0.0) };
 
     if state.buttons.len() < snap.buttons.len() {
@@ -123,18 +108,24 @@ pub fn diff_pad(
         }
 
         if i == 6 {
-            send_axis(&mut diff.events, server_id, 2, analog_axis_value(raw));
+            if let Some(id) = server_id {
+                out.push(FastDeviceOp::ControllerAxes { id, axes: 2, value: analog_axis_value(raw) });
+            }
         } else if i == 7 {
-            send_axis(&mut diff.events, server_id, 5, analog_axis_value(raw));
+            if let Some(id) = server_id {
+                out.push(FastDeviceOp::ControllerAxes { id, axes: 5, value: analog_axis_value(raw) });
+            }
         } else if (8..12).contains(&i) {
             if btn(snap, 8) != 0.0 && btn(snap, 9) != 0.0 {
-                diff.combo_release = true;
+                combo_release = true;
             }
-            send_button(&mut diff.events, server_id, i - 2, raw);
+            if let Some(id) = server_id {
+                out.push(FastDeviceOp::ControllerButton { id, button: i - 2, value: raw });
+            }
         } else if (12..16).contains(&i) {
             dpad_changed = true;
-        } else {
-            send_button(&mut diff.events, server_id, mapped, raw);
+        } else if let Some(id) = server_id {
+            out.push(FastDeviceOp::ControllerButton { id, button: mapped, value: raw });
         }
 
         if mapped < state.buttons.len() {
@@ -151,7 +142,9 @@ pub fn diff_pad(
         );
         if hat != state.last_hat {
             state.last_hat = hat;
-            send_pad(&mut diff.events, server_id, hat);
+            if let Some(id) = server_id {
+                out.push(FastDeviceOp::ControllerPad { id, hat });
+            }
         }
     }
 
@@ -168,7 +161,9 @@ pub fn diff_pad(
                     (-1, false) => 8,
                     _ => 0,
                 };
-                send_pad(&mut diff.events, server_id, hat);
+                if let Some(id) = server_id {
+                    out.push(FastDeviceOp::ControllerPad { id, hat });
+                }
                 if i < state.axes.len() {
                     state.axes[i] = v;
                 }
@@ -181,7 +176,9 @@ pub fn diff_pad(
             let extreme_hit = aval.abs() == MAX_AXIS && old != aval;
             if center_return || extreme_hit || (old - aval).abs() >= AXIS_THRESHOLD {
                 let temp_index = if i > 1 { i + 1 } else { i };
-                send_axis(&mut diff.events, server_id, temp_index, aval);
+                if let Some(id) = server_id {
+                    out.push(FastDeviceOp::ControllerAxes { id, axes: temp_index, value: aval });
+                }
                 if i < state.axes.len() {
                     state.axes[i] = aval;
                 }
@@ -189,7 +186,22 @@ pub fn diff_pad(
         }
     }
 
-    diff
+    combo_release
+}
+
+pub fn diff_pad(
+    state: &mut PadState,
+    snap: &PadSnapshot,
+    server_id: Option<u64>,
+    is_f310: bool,
+    iphone_axes_as_dpad: bool,
+) -> PadDiff {
+    let mut ops = Vec::new();
+    let combo_release = diff_pad_fast(state, snap, server_id, is_f310, iphone_axes_as_dpad, &mut ops);
+    PadDiff {
+        events: ops.into_iter().map(op_to_outbound).collect(),
+        combo_release,
+    }
 }
 
 pub fn controller_connected(name: &str) -> OutboundEvent {

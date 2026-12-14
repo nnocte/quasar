@@ -149,7 +149,25 @@ impl FastDeviceOp {
             ),
         };
         debug_assert!(res.is_ok());
-        String::from_utf8(buf).unwrap_or_default()
+        // SAFETY: serde_json always emits valid UTF-8.
+        unsafe { String::from_utf8_unchecked(buf) }
+    }
+
+    pub fn encode_pair(self, id_cmd: u64, time: Option<u64>, need_dc: bool) -> (String, Option<String>) {
+        let ws = self.encode_single(id_cmd, false, time);
+        if !need_dc {
+            return (ws, None);
+        }
+        // WHY: every Fast* struct ends with `"from_udp":false}`, so deriving the DC payload avoids a second JSON/float encode.
+        let dc = if let Some(prefix) = ws.strip_suffix("false}") {
+            let mut s = String::with_capacity(prefix.len() + 5);
+            s.push_str(prefix);
+            s.push_str("true}");
+            s
+        } else {
+            self.encode_single(id_cmd, true, time)
+        };
+        (ws, Some(dc))
     }
 }
 
@@ -403,6 +421,29 @@ mod tests {
         assert_eq!(v["id_cmd"], 42);
         assert_eq!(v["from_udp"], true);
         assert_eq!(v["time"], 123456);
+    }
+
+    #[test]
+    fn encode_pair_matches_encode_single_for_all_variants() {
+        let ops = [
+            FastDeviceOp::MouseMove { x: 0.125, y: 0.875, offset_x: -4, offset_y: 7, is_visible: false },
+            FastDeviceOp::MouseButton { is_pressed: true, btn: 2 },
+            FastDeviceOp::MouseWheel { delta_y: -1 },
+            FastDeviceOp::KeyboardButton { code: 0x57, is_pressed: true },
+            FastDeviceOp::ControllerButton { id: 3, button: 1, value: 0.75 },
+            FastDeviceOp::ControllerPad { id: 3, hat: 6 },
+            FastDeviceOp::ControllerAxes { id: 3, axes: 2, value: -16384 },
+        ];
+        for time in [None, Some(987654321)] {
+            for op in ops {
+                let (ws, dc) = op.encode_pair(99, time, true);
+                assert_eq!(ws, op.encode_single(99, false, time));
+                assert_eq!(dc.unwrap(), op.encode_single(99, true, time));
+                let (ws_only, dc_none) = op.encode_pair(99, time, false);
+                assert_eq!(ws_only, ws);
+                assert!(dc_none.is_none());
+            }
+        }
     }
 
     #[test]

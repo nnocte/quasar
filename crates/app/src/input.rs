@@ -1,5 +1,5 @@
-use quasar_protocol::gamepad::{diff_pad, PadSnapshot, PadState};
-use quasar_protocol::input::{keyboard_button, mouse_button, mouse_move, mouse_wheel};
+use quasar_protocol::gamepad::{diff_pad_fast, PadSnapshot, PadState};
+use quasar_protocol::input::{mouse_wheel_delta_sign, FastDeviceOp};
 use quasar_stream::session::InputSender;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,19 +166,19 @@ impl KeyboardMouseState {
         } else if !self.pressed.remove(&vk) {
             return;
         }
-        input.send_event(keyboard_button(vk as u64, pressed));
+        input.send_fast(FastDeviceOp::KeyboardButton { code: vk as u64, is_pressed: pressed });
     }
 
     pub fn release_all(&mut self, input: &InputSender) {
         let keys: Vec<u16> = self.pressed.drain().collect();
         for vk in keys {
-            input.send_event(keyboard_button(vk as u64, false));
+            input.send_fast(FastDeviceOp::KeyboardButton { code: vk as u64, is_pressed: false });
         }
         let held_btns = self.pressed_mouse;
         self.pressed_mouse = 0;
         for btn in 0..5u8 {
             if (held_btns & (1 << btn)) != 0 {
-                input.send_event(mouse_button(false, btn as i64));
+                input.send_fast(FastDeviceOp::MouseButton { is_pressed: false, btn: btn as i64 });
             }
         }
         self.rel_remainder = (0.0, 0.0);
@@ -189,13 +189,13 @@ impl KeyboardMouseState {
         let clamped = (norm.0.clamp(0.0, 1.0), norm.1.clamp(0.0, 1.0));
         self.last_norm = clamped;
         self.rel_remainder = (0.0, 0.0);
-        input.send_event(mouse_move(
-            clamped.0,
-            clamped.1,
-            movement.0.round() as i64,
-            movement.1.round() as i64,
-            true,
-        ));
+        input.send_fast(FastDeviceOp::MouseMove {
+            x: clamped.0,
+            y: clamped.1,
+            offset_x: movement.0.round() as i64,
+            offset_y: movement.1.round() as i64,
+            is_visible: true,
+        });
     }
 
     pub fn mouse_move_relative(&mut self, delta: (f64, f64), sense: f64, input: &InputSender) {
@@ -209,13 +209,13 @@ impl KeyboardMouseState {
         if ix == 0 && iy == 0 {
             return;
         }
-        input.send_event(mouse_move(
-            self.last_norm.0,
-            self.last_norm.1,
-            ix,
-            iy,
-            false,
-        ));
+        input.send_fast(FastDeviceOp::MouseMove {
+            x: self.last_norm.0,
+            y: self.last_norm.1,
+            offset_x: ix,
+            offset_y: iy,
+            is_visible: false,
+        });
     }
 
     pub fn mouse_button(&mut self, btn: i64, pressed: bool, input: &InputSender) {
@@ -227,7 +227,7 @@ impl KeyboardMouseState {
                 self.pressed_mouse &= !mask;
             }
         }
-        input.send_event(mouse_button(pressed, btn));
+        input.send_fast(FastDeviceOp::MouseButton { is_pressed: pressed, btn });
     }
 
     pub fn mouse_wheel_lines(&mut self, delta_lines: f64, input: &InputSender) {
@@ -245,9 +245,9 @@ impl KeyboardMouseState {
             return;
         }
         self.wheel_remainder -= steps as f64;
-        let dir = if steps > 0 { 1.0 } else { -1.0 };
+        let dy = mouse_wheel_delta_sign(if steps > 0 { 1.0 } else { -1.0 });
         for _ in 0..steps.unsigned_abs() {
-            input.send_event(mouse_wheel(dir));
+            input.send_fast(FastDeviceOp::MouseWheel { delta_y: dy });
         }
     }
 
@@ -318,18 +318,23 @@ pub fn spawn_gamepad_thread(
                     return;
                 }
             };
-            let mut states: HashMap<String, PadState> = HashMap::new();
+            let mut states: HashMap<usize, PadState> = HashMap::new();
             let mut names: HashMap<usize, String> = HashMap::new();
             let mut is_f310_map: HashMap<usize, bool> = HashMap::new();
+            let mut active_gids: HashSet<usize> = HashSet::with_capacity(4);
+            let mut snapshot = PadSnapshot { buttons: vec![0.0; 16], axes: vec![0.0; 4] };
+            let mut fast_ops: Vec<FastDeviceOp> = Vec::with_capacity(16);
             let mut counter: usize = 0;
             loop {
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = gilrs.next_event_blocking(Some(Duration::from_millis(1)));
+                // WHY: sleep longer when no controller is connected while still waking immediately on HID connect.
+                let wait_ms = if states.is_empty() { 25 } else { 1 };
+                let _ = gilrs.next_event_blocking(Some(Duration::from_millis(wait_ms)));
                 while gilrs.next_event().is_some() {}
 
-                let mut active_names: HashSet<String> = HashSet::with_capacity(states.len().max(2));
+                active_gids.clear();
                 for (gid, pad) in gilrs.gamepads() {
                     let gid_usize: usize = gid.into();
                     let name = names.entry(gid_usize).or_insert_with(|| {
@@ -340,32 +345,35 @@ pub fn spawn_gamepad_thread(
                     let is_f310 = *is_f310_map
                         .entry(gid_usize)
                         .or_insert_with(|| pad.name().to_ascii_lowercase().contains("f310"));
-                    active_names.insert(name.clone());
-                    let server_id = controller_ids.lock().unwrap().get(name).copied();
-                    if server_id.is_none() && !states.contains_key(name) {
+                    active_gids.insert(gid_usize);
+                    let server_id = controller_ids.lock().unwrap().get(name.as_str()).copied();
+                    if server_id.is_none() && !states.contains_key(&gid_usize) {
                         input.send_event(quasar_protocol::gamepad::controller_connected(name));
-                        states.insert(name.clone(), PadState::new());
+                        states.insert(gid_usize, PadState::new());
                         continue;
                     }
-                    let snapshot = snapshot_of(&pad);
-                    let state = states.entry(name.clone()).or_default();
-                    let diff = diff_pad(state, &snapshot, server_id, is_f310, false);
-                    for ev in diff.events {
-                        input.send_event(ev);
+                    fill_snapshot_of(&pad, &mut snapshot);
+                    let state = states.entry(gid_usize).or_default();
+                    let _ = diff_pad_fast(state, &snapshot, server_id, is_f310, false, &mut fast_ops);
+                    for op in fast_ops.drain(..) {
+                        input.send_fast(op);
                     }
                 }
 
-                if states.len() > active_names.len() {
-                    let vanished: Vec<String> = states
+                if states.len() > active_gids.len() {
+                    let vanished: Vec<usize> = states
                         .keys()
-                        .filter(|n| !active_names.contains(*n))
-                        .cloned()
+                        .copied()
+                        .filter(|g| !active_gids.contains(g))
                         .collect();
-                    for name in vanished {
-                        states.remove(&name);
-                        if let Some(id) = controller_ids.lock().unwrap().remove(&name) {
-                            input.send_event(quasar_protocol::gamepad::controller_disconnected(id));
+                    for gid_usize in vanished {
+                        states.remove(&gid_usize);
+                        if let Some(name) = names.remove(&gid_usize) {
+                            if let Some(id) = controller_ids.lock().unwrap().remove(&name) {
+                                input.send_event(quasar_protocol::gamepad::controller_disconnected(id));
+                            }
                         }
+                        is_f310_map.remove(&gid_usize);
                     }
                 }
             }
@@ -383,36 +391,32 @@ impl GamepadThread {
     }
 }
 
-fn snapshot_of(pad: &gilrs::Gamepad) -> PadSnapshot {
+fn fill_snapshot_of(pad: &gilrs::Gamepad, out: &mut PadSnapshot) {
     use gilrs::{Axis, Button};
     let b = |btn: Button| pad.button_data(btn).map(|d| d.value()).unwrap_or(0.0);
     let a = |axis: Axis| pad.axis_data(axis).map(|d| d.value()).unwrap_or(0.0);
-    PadSnapshot {
-        buttons: vec![
-            b(Button::South),
-            b(Button::East),
-            b(Button::West),
-            b(Button::North),
-            b(Button::LeftTrigger),
-            b(Button::RightTrigger),
-            b(Button::LeftTrigger2),
-            b(Button::RightTrigger2),
-            b(Button::Select),
-            b(Button::Start),
-            b(Button::LeftThumb),
-            b(Button::RightThumb),
-            b(Button::DPadUp),
-            b(Button::DPadDown),
-            b(Button::DPadLeft),
-            b(Button::DPadRight),
-        ],
-        axes: vec![
-            a(Axis::LeftStickX),
-            a(Axis::LeftStickY),
-            a(Axis::RightStickX),
-            a(Axis::RightStickY),
-        ],
-    }
+    out.buttons.resize(16, 0.0);
+    out.buttons[0] = b(Button::South);
+    out.buttons[1] = b(Button::East);
+    out.buttons[2] = b(Button::West);
+    out.buttons[3] = b(Button::North);
+    out.buttons[4] = b(Button::LeftTrigger);
+    out.buttons[5] = b(Button::RightTrigger);
+    out.buttons[6] = b(Button::LeftTrigger2);
+    out.buttons[7] = b(Button::RightTrigger2);
+    out.buttons[8] = b(Button::Select);
+    out.buttons[9] = b(Button::Start);
+    out.buttons[10] = b(Button::LeftThumb);
+    out.buttons[11] = b(Button::RightThumb);
+    out.buttons[12] = b(Button::DPadUp);
+    out.buttons[13] = b(Button::DPadDown);
+    out.buttons[14] = b(Button::DPadLeft);
+    out.buttons[15] = b(Button::DPadRight);
+    out.axes.resize(4, 0.0);
+    out.axes[0] = a(Axis::LeftStickX);
+    out.axes[1] = a(Axis::LeftStickY);
+    out.axes[2] = a(Axis::RightStickX);
+    out.axes[3] = a(Axis::RightStickY);
 }
 
 #[cfg(test)]

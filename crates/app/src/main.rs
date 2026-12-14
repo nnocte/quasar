@@ -827,6 +827,21 @@ fn apply_full_visible_window_frame(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
+fn window_ns_window_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    window.window_handle().ok().and_then(|h| match h.as_raw() {
+        RawWindowHandle::AppKit(appkit) => {
+            let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+            content_view.window().map(|w| Retained::as_ptr(&w) as *mut std::ffi::c_void)
+        }
+        _ => None,
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn screen_max_refresh_hz(window: &Window) -> f32 {
     use objc2_app_kit::{NSScreen, NSView};
     use objc2_foundation::MainThreadMarker;
@@ -980,6 +995,11 @@ fn exit_stream_fullscreen(window: &Window) {
         window.set_fullscreen(None);
     }
     apply_game_presentation_options(false);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_ns_window_ptr(_window: &Window) -> Option<*mut std::ffi::c_void> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3396,6 +3416,8 @@ struct StreamingUi {
     cursor_name_applied: Option<String>,
     cursor_image_applied_name: Option<String>,
     last_raw_motion: Instant,
+    window_phys_size: (u32, u32),
+    window_scale: f64,
 }
 
 impl StreamingUi {
@@ -3470,7 +3492,10 @@ struct App {
     streaming: Option<StreamingUi>,
     modifiers: ModifiersState,
     bg_pause: Arc<AtomicBool>,
+    quit_for_update: Arc<AtomicBool>,
+    smoke_enabled: bool,
     smoke_started: bool,
+    last_control_flow_until: Option<Instant>,
     _instance_lock: std::fs::File,
     _runtime: tokio::runtime::Runtime,
 }
@@ -3530,6 +3555,7 @@ impl App {
     fn start_streaming(&mut self, parts: state::StreamParts) {
         self.bg_pause.store(true, Ordering::Release);
         self.next_ui_repaint = None;
+        self.last_control_flow_until = None;
         self.ui_state.capturing_keybind = None;
         let Some(window) = self.window.clone() else { return };
         let initial_snap = parts.stats.snapshot();
@@ -3621,12 +3647,13 @@ impl App {
             }
         }
         let presenter = if settings.vsync {
-            StreamPresenter::Vsync(VsyncPresenter::start(
+            StreamPresenter::Vsync(VsyncPresenter::start_for_window(
                 renderer,
                 parts.slot.clone(),
                 adjust,
                 scale as f32,
                 refresh_hz,
+                window_ns_window_ptr(&window),
             ))
         } else {
             StreamPresenter::Immediate(Box::new(renderer))
@@ -3690,6 +3717,8 @@ impl App {
             cursor_name_applied: None,
             cursor_image_applied_name: None,
             last_raw_motion: now - Duration::from_secs(10),
+            window_phys_size: (phys.width.max(1), phys.height.max(1)),
+            window_scale: scale,
         });
         // WHY: paint the first decoded frame immediately so leaving the launch splash never flashes black.
         self.present_pending_frame();
@@ -3697,6 +3726,7 @@ impl App {
 
     fn stop_streaming(&mut self, mode: StopMode) {
         let Some(mut streaming) = self.streaming.take() else { return };
+        self.last_control_flow_until = None;
         *streaming.parts.cursor_notify.lock().unwrap() = None;
         if let Some(window) = &self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -3816,8 +3846,7 @@ impl App {
             }
             st.session_overlay_open = open;
             if open {
-                let sender = st.parts.input.clone();
-                st.kb_mouse.release_all(&sender);
+                st.kb_mouse.release_all(&st.parts.input);
                 if let (Some(outs), Some(ins)) = (outputs_snap.as_deref(), inputs_snap.as_deref()) {
                     st.sync_audio_devices(outs, ins);
                 }
@@ -4332,8 +4361,7 @@ impl App {
                     st.platform_view.set_inactivity_overlay(Some(rem));
                 }
                 if !was_visible {
-                    let sender = st.parts.input.clone();
-                    st.kb_mouse.release_all(&sender);
+                    st.kb_mouse.release_all(&st.parts.input);
                     cursor_resync_needed = true;
                     if !st.window_focused {
                         PlatformStreamView::request_user_attention();
@@ -4602,9 +4630,8 @@ impl ApplicationHandler<UserEvent> for App {
                         st.parts.input.send_event(mouse_connected(false, false, false));
                     }
                     st.last_raw_motion = Instant::now();
-                    let sender = st.parts.input.clone();
                     let sense = st.sense as f64;
-                    st.kb_mouse.mouse_move_relative(delta, sense, &sender);
+                    st.kb_mouse.mouse_move_relative(delta, sense, &st.parts.input);
                 }
             }
         }
@@ -4624,7 +4651,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::UiDirty => {
                 self.ui_wake_pending.store(false, Ordering::Release);
-                if self.shared.lock().map(|g| g.quit_for_update).unwrap_or(false) {
+                if self.quit_for_update.load(Ordering::Acquire) {
                     event_loop.exit();
                     return;
                 }
@@ -4638,11 +4665,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.shared.lock().map(|g| g.quit_for_update).unwrap_or(false) {
+        if self.quit_for_update.load(Ordering::Acquire) {
             event_loop.exit();
             return;
         }
-        if !self.smoke_started && std::env::var_os("QUASAR_SMOKE_STREAM").is_some() && self.window.is_some() {
+        if self.smoke_enabled && !self.smoke_started && self.window.is_some() {
             self.smoke_started = true;
             let slot = FrameSlot::new();
             {
@@ -4701,7 +4728,11 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(st) = &self.streaming {
                 let next_health = st.last_health_check + Duration::from_millis(250);
                 let next_hud = st.last_hud_metrics + Duration::from_secs(1);
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_health.min(next_hud)));
+                let deadline = next_health.min(next_hud);
+                if self.last_control_flow_until != Some(deadline) {
+                    self.last_control_flow_until = Some(deadline);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                }
             }
             return;
         }
@@ -4719,11 +4750,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
+                self.last_control_flow_until = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
+            } else if self.last_control_flow_until != Some(deadline) {
+                self.last_control_flow_until = Some(deadline);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
-        } else {
+        } else if self.last_control_flow_until.is_some() {
+            self.last_control_flow_until = None;
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
@@ -4750,7 +4784,9 @@ impl App {
             }
             WindowEvent::Resized(size) => {
                 if let Some(st) = self.streaming.as_mut() {
-                    let scale = window.scale_factor();
+                    let scale = window.scale_factor().max(0.5);
+                    st.window_phys_size = (size.width.max(1), size.height.max(1));
+                    st.window_scale = scale;
                     st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
                     st.platform_view.resize(size.width, size.height, scale);
@@ -4759,9 +4795,12 @@ impl App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(st) = self.streaming.as_mut() {
                     let size = window.inner_size();
-                    st.presenter.set_hud_scale(scale_factor as f32);
+                    let scale = scale_factor.max(0.5);
+                    st.window_phys_size = (size.width.max(1), size.height.max(1));
+                    st.window_scale = scale;
+                    st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
-                    st.platform_view.resize(size.width, size.height, scale_factor);
+                    st.platform_view.resize(size.width, size.height, scale);
                 }
             }
             WindowEvent::KeyboardInput { event: key_event, .. } => {
@@ -4898,8 +4937,7 @@ impl App {
 
                 if let Some(st) = self.streaming.as_mut() {
                     let vk = input::key_to_vk(code);
-                    let input_sender = st.parts.input.clone();
-                    st.kb_mouse.key_event(vk, pressed, &input_sender);
+                    st.kb_mouse.key_event(vk, pressed, &st.parts.input);
                 }
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -4982,19 +5020,18 @@ impl App {
                 if let (Some(btn), Some(st)) = (btn, self.streaming.as_mut()) {
                     if pressed && !st.mouse_activated {
                         st.mouse_activated = true;
-                        let sender = st.parts.input.clone();
-                        sender.send_event(cursor_missed());
-                        sender.send_event(mouse_connected(false, false, false));
+                        st.parts.input.send_event(cursor_missed());
+                        st.parts.input.send_event(mouse_connected(false, false, false));
                     }
-                    let sender = st.parts.input.clone();
-                    st.kb_mouse.mouse_button(btn, pressed, &sender);
+                    st.kb_mouse.mouse_button(btn, pressed, &st.parts.input);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let scale = window.scale_factor();
-                let logical = position.to_logical::<f64>(scale);
-                let (win_w, win_h) = self.window_logical_size();
                 if let Some(st) = self.streaming.as_mut() {
+                    let scale = st.window_scale;
+                    let logical = position.to_logical::<f64>(scale);
+                    let win_w = st.window_phys_size.0 as f64 / scale;
+                    let win_h = st.window_phys_size.1 as f64 / scale;
                     st.last_logical = (logical.x, logical.y);
                     if st.inactivity_overlay_visible || st.session_overlay_open {
                         let layout = OverlayLayout::compute(win_w, win_h, st.overlay_state);
@@ -5023,11 +5060,10 @@ impl App {
                         return;
                     }
                     let cursor_visible = st.parts.cursor_visible.load(Ordering::Acquire);
-                    let sender = st.parts.input.clone();
                     if !st.mouse_activated {
                         st.mouse_activated = true;
-                        sender.send_event(cursor_missed());
-                        sender.send_event(mouse_connected(false, false, false));
+                        st.parts.input.send_event(cursor_missed());
+                        st.parts.input.send_event(mouse_connected(false, false, false));
                     }
                     if cursor_visible {
                         let (sw, sh) = st.presenter.stream_dims().unwrap_or(st.stream_dims);
@@ -5036,19 +5072,19 @@ impl App {
                             logical.x - st.last_physical.0 / scale,
                             logical.y - st.last_physical.1 / scale,
                         );
-                        st.kb_mouse.mouse_move_absolute(norm, movement, &sender);
+                        st.kb_mouse.mouse_move_absolute(norm, movement, &st.parts.input);
                         st.last_physical = (position.x, position.y);
                     } else if st.cursor_locked || st.last_raw_motion.elapsed() < Duration::from_millis(250) {
                         st.last_physical = (position.x, position.y);
                     } else {
-                        let size = window.inner_size();
-                        let center = PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0);
+                        let (pw, ph) = st.window_phys_size;
+                        let center = PhysicalPosition::new(pw as f64 / 2.0, ph as f64 / 2.0);
                         let delta_phys = (position.x - center.x, position.y - center.y);
                         if delta_phys != (0.0, 0.0) {
                             st.kb_mouse.mouse_move_relative(
                                 (delta_phys.0 / scale, delta_phys.1 / scale),
                                 st.sense as f64,
-                                &sender,
+                                &st.parts.input,
                             );
                             let _ = window.set_cursor_position(center);
                             st.last_physical = (center.x, center.y);
@@ -5061,13 +5097,12 @@ impl App {
                     if st.session_overlay_open || st.inactivity_overlay_visible {
                         return;
                     }
-                    let sender = st.parts.input.clone();
                     match delta {
                         MouseScrollDelta::LineDelta(_x, y) => {
-                            st.kb_mouse.mouse_wheel_lines(y as f64, &sender);
+                            st.kb_mouse.mouse_wheel_lines(y as f64, &st.parts.input);
                         }
                         MouseScrollDelta::PixelDelta(p) => {
-                            st.kb_mouse.mouse_wheel_pixels(p.y, &sender);
+                            st.kb_mouse.mouse_wheel_pixels(p.y, &st.parts.input);
                         }
                     }
                 }
@@ -5075,14 +5110,13 @@ impl App {
             WindowEvent::Focused(focused) => {
                 if let Some(st) = self.streaming.as_mut() {
                     st.window_focused = focused;
-                    let sender = st.parts.input.clone();
                     if focused {
                         if st.fullscreen_active {
                             apply_game_presentation_options(true);
                         }
                         st.parts.slot.force_reset.store(true, Ordering::Relaxed);
                     } else {
-                        st.kb_mouse.release_all(&sender);
+                        st.kb_mouse.release_all(&st.parts.input);
                     }
                 }
                 self.sync_cursor_grab_and_shape(event_loop, true);
@@ -5227,6 +5261,7 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("quasar-rt")
+        .on_thread_start(quasar_media::promote_current_thread_interactive)
         .build()
         .expect("tokio runtime");
     if std::env::var_os("QUASAR_LIVE_PROBE").is_some() {
@@ -5240,11 +5275,13 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     let bg_pause = Arc::new(AtomicBool::new(false));
+    let quit_for_update = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Mutex::new(Shared {
         settings: Some(SettingsFile::load()),
         hw_av1: quasar_media::vt_decoder::VtDecoder::supports_av1(),
         hw_hevc: quasar_media::vt_decoder::VtDecoder::supports_hevc(),
         bg_pause: bg_pause.clone(),
+        quit_for_update: quit_for_update.clone(),
         ..Shared::default()
     }));
     {
@@ -5279,7 +5316,10 @@ fn main() {
         streaming: None,
         modifiers: ModifiersState::empty(),
         bg_pause,
+        quit_for_update,
+        smoke_enabled: std::env::var_os("QUASAR_SMOKE_STREAM").is_some(),
         smoke_started: false,
+        last_control_flow_until: None,
         _instance_lock: instance_lock,
         _runtime: runtime,
     };

@@ -121,6 +121,7 @@ mod macos {
         pub fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
         pub fn VTSessionSetProperty(session: *mut c_void, property_key: CFStringRef, property_value: CFTypeRef) -> OSStatus;
         pub static kVTDecompressionPropertyKey_RealTime: CFStringRef;
+        pub static kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount: CFStringRef;
         pub fn VTIsHardwareDecodeSupported(codec_type: u32) -> bool;
 
         pub fn CMVideoFormatDescriptionCreateFromH264ParameterSets(

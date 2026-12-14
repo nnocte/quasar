@@ -1616,7 +1616,7 @@ pub struct Shared {
     pub hw_hevc: bool,
     pub bg_pause: Arc<AtomicBool>,
     pub update_state: UpdateState,
-    pub quit_for_update: bool,
+    pub quit_for_update: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -2752,7 +2752,7 @@ pub fn spawn_worker(
                                 {
                                     let mut g = shared2.lock().unwrap();
                                     g.update_state = UpdateState::Installing { version: ver };
-                                    g.quit_for_update = true;
+                                    g.quit_for_update.store(true, Ordering::Release);
                                 }
                                 wake2();
                             }

@@ -1101,7 +1101,7 @@ impl Av1Assembler {
         }
     }
 
-    fn ingest(&mut self, header: &RtpHeader, payload: &[u8]) {
+    fn ingest<'a>(&mut self, header: &RtpHeader, payload: &'a [u8]) {
         if self.current_ts.is_none() {
             self.current_ts = Some(header.timestamp);
         }
@@ -1121,14 +1121,28 @@ impl Av1Assembler {
         }
 
         let mut rest = &payload[1..];
-        let mut elements: Vec<&[u8]> = Vec::with_capacity(if w > 0 { w } else { 4 });
+        let mut stack_elems: [&[u8]; 8] = [&[]; 8];
+        let mut stack_len = 0usize;
+        let mut heap_elems: Vec<&[u8]> = Vec::new();
+        let mut push_elem = |slice: &'a [u8]| {
+            if heap_elems.is_empty() && stack_len < stack_elems.len() {
+                stack_elems[stack_len] = slice;
+                stack_len += 1;
+            } else {
+                if heap_elems.is_empty() {
+                    heap_elems.reserve(stack_len + 4);
+                    heap_elems.extend_from_slice(&stack_elems[..stack_len]);
+                }
+                heap_elems.push(slice);
+            }
+        };
 
         if w == 0 {
             while !rest.is_empty() {
                 if let Some((sz, consumed)) = read_leb128(rest) {
                     let after = &rest[consumed..];
                     if after.len() >= sz {
-                        elements.push(&after[..sz]);
+                        push_elem(&after[..sz]);
                         rest = &after[sz..];
                     } else {
                         break;
@@ -1145,21 +1159,26 @@ impl Av1Assembler {
                     if after.len() < sz {
                         return;
                     }
-                    elements.push(&after[..sz]);
+                    push_elem(&after[..sz]);
                     rest = &after[sz..];
                 } else {
-                    elements.push(rest);
+                    push_elem(rest);
                     rest = &[];
                 }
             }
         }
 
-        let count = elements.len();
+        let elems: &[&[u8]] = if heap_elems.is_empty() {
+            &stack_elems[..stack_len]
+        } else {
+            &heap_elems
+        };
+        let count = elems.len();
         if count == 0 {
             return;
         }
 
-        for (idx, elem) in elements.into_iter().enumerate() {
+        for (idx, &elem) in elems.iter().enumerate() {
             let is_first = idx == 0;
             let is_last = idx + 1 == count;
 

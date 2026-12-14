@@ -439,9 +439,11 @@ impl InputSender {
     // WHY: do not update last_input_ms so synthetic keepalives never mask real user idle time.
     pub fn send_synthetic_op(&self, op: FastDeviceOp) {
         let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
-        self.send_ws_raw(op.encode_single(id, false, None));
-        if self.dc_open.load(Ordering::Acquire) {
-            self.send_dc_raw(op.encode_single(id, true, None));
+        let dc_active = self.dc_open.load(Ordering::Acquire);
+        let (ws_str, dc_str) = op.encode_pair(id, None, dc_active);
+        self.send_ws_raw(ws_str);
+        if let Some(dc) = dc_str {
+            self.send_dc_raw(dc);
         }
     }
 
@@ -456,6 +458,40 @@ impl InputSender {
         self.last_input_ms.load(Ordering::Relaxed)
     }
 
+    fn next_rtt_time_tag(&self) -> Option<u64> {
+        let n = self.rtt_counter.fetch_add(1, Ordering::Relaxed);
+        if n % 30 == 29 {
+            let now_inst = Instant::now();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1);
+            let unique_ms = now_ms.saturating_add((n as u64) & 3);
+            self.rtt_probes.lock().unwrap().record(unique_ms, now_inst);
+            Some(unique_ms)
+        } else {
+            None
+        }
+    }
+
+    // WHY: bypasses serde_json::Value DOM allocation on 1000 Hz mouse/key/gamepad hot paths.
+    pub fn send_fast(&self, op: FastDeviceOp) {
+        self.last_input_ms
+            .store(self.boot_instant.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+        if let FastDeviceOp::MouseMove { x, y, .. } = op {
+            self.last_cursor_x_bits.store(x.to_bits(), Ordering::Relaxed);
+            self.last_cursor_y_bits.store(y.to_bits(), Ordering::Relaxed);
+        }
+        let time_tag = self.next_rtt_time_tag();
+        let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
+        let dc_active = self.dc_open.load(Ordering::Acquire);
+        let (ws_str, dc_str) = op.encode_pair(id, time_tag, dc_active);
+        self.send_ws_raw(ws_str);
+        if let Some(dc) = dc_str {
+            self.send_dc_raw(dc);
+        }
+    }
+
     pub fn send_event(&self, mut event: OutboundEvent) {
         if event.external_device {
             self.last_input_ms
@@ -464,30 +500,18 @@ impl InputSender {
                 self.last_cursor_x_bits.store(x.to_bits(), Ordering::Relaxed);
                 self.last_cursor_y_bits.store(y.to_bits(), Ordering::Relaxed);
             }
-            let n = self.rtt_counter.fetch_add(1, Ordering::Relaxed);
-            let mut time_tag: Option<u64> = None;
-            if n % 30 == 29 {
-                let now_inst = Instant::now();
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(1);
-                let unique_ms = now_ms.saturating_add((n as u64) & 3);
-                self.rtt_probes.lock().unwrap().record(unique_ms, now_inst);
-                time_tag = Some(unique_ms);
-            } else if let Some(existing) = event.value.get("time").and_then(|v| v.as_u64()) {
-                time_tag = Some(existing);
-            }
+            let time_tag = self
+                .next_rtt_time_tag()
+                .or_else(|| event.value.get("time").and_then(|v| v.as_u64()));
 
             let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
             let dc_active = self.dc_open.load(Ordering::Acquire);
 
             if let Some(fast) = event.fast {
-                let ws_str = fast.encode_single(id, false, time_tag);
+                let (ws_str, dc_str) = fast.encode_pair(id, time_tag, dc_active);
                 self.send_ws_raw(ws_str);
-                if dc_active {
-                    let dc_str = fast.encode_single(id, true, time_tag);
-                    self.send_dc_raw(dc_str);
+                if let Some(dc) = dc_str {
+                    self.send_dc_raw(dc);
                 }
             } else {
                 if let Some(t) = time_tag {
@@ -626,39 +650,14 @@ pub struct ParsedRed<'a> {
 }
 
 pub fn parse_rfc2198_red(payload: &[u8]) -> Option<ParsedRed<'_>> {
-    if payload.is_empty() {
-        return None;
-    }
-    let mut pos = 0usize;
-    let mut red_headers: Vec<(u8, u32, usize)> = Vec::new();
-    let primary_pt: u8;
-
-    loop {
-        if pos >= payload.len() {
-            return None;
-        }
-        let b0 = payload[pos];
-        let has_more = (b0 & 0x80) != 0;
-        let pt = b0 & 0x7F;
-        if !has_more {
-            primary_pt = pt;
-            pos += 1;
-            break;
-        }
-        if pos + 4 > payload.len() {
-            return None;
-        }
-        let b1 = payload[pos + 1];
-        let b2 = payload[pos + 2];
-        let b3 = payload[pos + 3];
-        let ts_offset = ((b1 as u32) << 6) | ((b2 as u32) >> 2);
-        let block_len = (((b2 & 0x03) as usize) << 8) | (b3 as usize);
-        red_headers.push((pt, ts_offset, block_len));
-        pos += 4;
-    }
-
-    let mut redundant = Vec::with_capacity(red_headers.len());
-    for (pt, ts_offset, len) in red_headers {
+    let mut headers: [(u8, u32, usize); 4] = [(0, 0, 0); 4];
+    let mut hdr_len = 0usize;
+    let mut overflow: Vec<(u8, u32, usize)> = Vec::new();
+    let (primary_pt, pos) = parse_rfc2198_headers(payload, &mut headers, &mut hdr_len, &mut overflow)?;
+    let hdr_slice: &[(u8, u32, usize)] = if overflow.is_empty() { &headers[..hdr_len] } else { &overflow };
+    let mut pos = pos;
+    let mut redundant = Vec::with_capacity(hdr_slice.len());
+    for &(pt, ts_offset, len) in hdr_slice {
         let end = pos.checked_add(len)?;
         if end > payload.len() {
             return None;
@@ -676,6 +675,82 @@ pub fn parse_rfc2198_red(payload: &[u8]) -> Option<ParsedRed<'_>> {
         primary_pt,
         primary: &payload[pos..],
     })
+}
+
+fn parse_rfc2198_headers(
+    payload: &[u8],
+    stack: &mut [(u8, u32, usize); 4],
+    stack_len: &mut usize,
+    overflow: &mut Vec<(u8, u32, usize)>,
+) -> Option<(u8, usize)> {
+    if payload.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    *stack_len = 0;
+    overflow.clear();
+    loop {
+        if pos >= payload.len() {
+            return None;
+        }
+        let b0 = payload[pos];
+        let has_more = (b0 & 0x80) != 0;
+        let pt = b0 & 0x7F;
+        if !has_more {
+            return Some((pt, pos + 1));
+        }
+        if pos + 4 > payload.len() {
+            return None;
+        }
+        let b1 = payload[pos + 1];
+        let b2 = payload[pos + 2];
+        let b3 = payload[pos + 3];
+        let ts_offset = ((b1 as u32) << 6) | ((b2 as u32) >> 2);
+        let block_len = (((b2 & 0x03) as usize) << 8) | (b3 as usize);
+        if overflow.is_empty() && *stack_len < stack.len() {
+            stack[*stack_len] = (pt, ts_offset, block_len);
+            *stack_len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.extend_from_slice(&stack[..*stack_len]);
+            }
+            overflow.push((pt, ts_offset, block_len));
+        }
+        pos += 4;
+    }
+}
+
+fn parse_rfc2198_red_fast<'a>(
+    payload: &'a [u8],
+    red_blocks: &mut [RedBlock<'a>; 4],
+    red_count: &mut usize,
+    hdr_overflow: &mut Vec<(u8, u32, usize)>,
+) -> Option<&'a [u8]> {
+    let mut hdr_stack: [(u8, u32, usize); 4] = [(0, 0, 0); 4];
+    let mut hdr_len = 0usize;
+    let (_primary_pt, mut pos) = parse_rfc2198_headers(payload, &mut hdr_stack, &mut hdr_len, hdr_overflow)?;
+    let hdrs: &[(u8, u32, usize)] = if hdr_overflow.is_empty() {
+        &hdr_stack[..hdr_len]
+    } else {
+        hdr_overflow
+    };
+    *red_count = 0;
+    for &(pt, ts_offset, len) in hdrs {
+        let end = pos.checked_add(len)?;
+        if end > payload.len() {
+            return None;
+        }
+        if *red_count < red_blocks.len() {
+            red_blocks[*red_count] = RedBlock {
+                payload_type: pt,
+                ts_offset,
+                data: &payload[pos..end],
+            };
+            *red_count += 1;
+        }
+        pos = end;
+    }
+    Some(&payload[pos..])
 }
 
 async fn run_track_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>) {
@@ -1278,6 +1353,7 @@ async fn run_audio_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     let is_red = mime.contains("red");
     let mut output_tried = false;
     let mut scratch = vec![0f32; 5760];
+    let mut red_hdr_overflow: Vec<(u8, u32, usize)> = Vec::new();
     let mut last_seq: Option<u16> = None;
     let mut last_ts: Option<u32> = None;
 
@@ -1306,10 +1382,16 @@ async fn run_audio_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
         }
         last_seq = Some(seq);
 
-        let parsed_red = if is_red { parse_rfc2198_red(&pkt.payload) } else { None };
+        let mut red_blocks = [
+            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+        ];
+        let mut red_count = 0usize;
         let opus_payload: &[u8] = if is_red {
-            match &parsed_red {
-                Some(r) if !r.primary.is_empty() => r.primary,
+            match parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, &mut red_hdr_overflow) {
+                Some(primary) if !primary.is_empty() => primary,
                 _ => continue,
             }
         } else {
@@ -1321,18 +1403,19 @@ async fn run_audio_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
 
         if missing_packets > 0 {
             let mut recovered_by_red = 0usize;
-            if let (Some(red), Some(prev_ts)) = (&parsed_red, last_ts) {
-                let mut candidates: Vec<&RedBlock<'_>> = red
-                    .redundant
-                    .iter()
-                    .filter(|b| !b.data.is_empty() && ts.wrapping_sub(b.ts_offset).wrapping_sub(prev_ts) as i32 > 0)
-                    .collect();
-                candidates.sort_by_key(|b| std::cmp::Reverse(b.ts_offset));
-                for blk in candidates.into_iter().take(missing_packets) {
-                    if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
-                        let frames = spc.min(scratch.len() / 2);
-                        push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
-                        recovered_by_red += 1;
+            if is_red && red_count > 0 {
+                if let Some(prev_ts) = last_ts {
+                    let mut candidates: Vec<&RedBlock<'_>> = red_blocks[..red_count]
+                        .iter()
+                        .filter(|b| !b.data.is_empty() && ts.wrapping_sub(b.ts_offset).wrapping_sub(prev_ts) as i32 > 0)
+                        .collect();
+                    candidates.sort_by_key(|b| std::cmp::Reverse(b.ts_offset));
+                    for blk in candidates.into_iter().take(missing_packets) {
+                        if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
+                            let frames = spc.min(scratch.len() / 2);
+                            push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
+                            recovered_by_red += 1;
+                        }
                     }
                 }
             }
@@ -2634,6 +2717,39 @@ mod tests {
         let t = parsed["time"].as_f64().expect("30th event should carry RTT time");
         let rtt = sender.resolve_rtt_ms(t);
         assert!((0.0..500.0).contains(&rtt));
+    }
+
+    #[test]
+    fn send_fast_matches_send_event_and_records_cursor_and_dc() {
+        let sender = InputSender::new();
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<String>();
+        let (dc_tx, mut dc_rx) = mpsc::channel::<String>(16);
+        sender.attach_ws(ws_tx);
+        sender.attach_dc(dc_tx);
+        sender.set_dc_open(true);
+
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.75,
+            y: 0.25,
+            offset_x: 4,
+            offset_y: -3,
+            is_visible: false,
+        });
+        assert_eq!(sender.last_cursor_pos(), (0.75, 0.25));
+        assert!(sender.recently_active(Duration::from_secs(5)));
+
+        let ws: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws")).unwrap();
+        let dc: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc")).unwrap();
+        assert_eq!(ws["type"], "mouse");
+        assert_eq!(ws["action"], "move");
+        assert_eq!(ws["X"], 0.75);
+        assert_eq!(ws["Y"], 0.25);
+        assert_eq!(ws["offsetX"], 4);
+        assert_eq!(ws["offsetY"], -3);
+        assert_eq!(ws["isVisible"], false);
+        assert_eq!(ws["from_udp"], false);
+        assert_eq!(dc["from_udp"], true);
+        assert_eq!(ws["id_cmd"], dc["id_cmd"]);
     }
 
     #[test]
