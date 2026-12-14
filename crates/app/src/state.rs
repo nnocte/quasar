@@ -1098,6 +1098,41 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bitrate() -> u32 {
+    45
+}
+
+fn default_framerate() -> u32 {
+    120
+}
+
+fn default_auto_str() -> String {
+    "Auto".to_string()
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn quasar_home_dir() -> std::path::PathBuf {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(h);
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_dir.is_null() {
+            let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
+            if let Ok(s) = cstr.to_str() {
+                if !s.is_empty() {
+                    return std::path::PathBuf::from(s);
+                }
+            }
+        }
+    }
+    std::path::PathBuf::new()
+}
+
 impl SettingsFile {
     pub fn to_stream_settings(&self) -> StreamSettings {
         StreamSettings {
@@ -1129,23 +1164,134 @@ impl SettingsFile {
     }
 
     pub fn path() -> std::path::PathBuf {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                    .join(".local")
-                    .join("share")
-            });
-        base.join("quasar").join("settings.json")
+        // WHY: anchor to the user's real HOME so relaunches via LaunchServices/updater never diverge from terminal XDG_DATA_HOME.
+        quasar_home_dir()
+            .join(".local")
+            .join("share")
+            .join("quasar")
+            .join("settings.json")
+    }
+
+    fn candidate_paths() -> Vec<std::path::PathBuf> {
+        let canonical = Self::path();
+        let mut paths = vec![canonical.clone(), canonical.with_extension("json.bak")];
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let xdg_path = std::path::PathBuf::from(xdg).join("quasar").join("settings.json");
+            if xdg_path != canonical {
+                paths.push(xdg_path.clone());
+                paths.push(xdg_path.with_extension("json.bak"));
+            }
+        }
+        paths
+    }
+
+    fn parse_lenient(text: &str) -> Option<Self> {
+        if let Ok(parsed) = serde_json::from_str::<SettingsJson>(text) {
+            return Some(Self::from_json(&parsed));
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+            return None;
+        };
+        let mut s = Self::default();
+        if let Some(v) = map.get("max_bitrate_mbps").and_then(|v| v.as_u64()) {
+            s.max_bitrate_mbps = clamp_bitrate_mbps(v as u32);
+        }
+        if let Some(v) = map.get("max_framerate").and_then(|v| v.as_u64()) {
+            s.max_framerate = normalize_valid_framerate(v as u32);
+        }
+        if let Some(v) = map.get("resolution").and_then(|v| v.as_str()) {
+            s.resolution = parse_resolution(v);
+        }
+        if let Some(v) = map.get("encoding").and_then(|v| v.as_str()) {
+            s.encoding = parse_encoding(v);
+        }
+        if let Some(v) = map.get("quality").and_then(|v| v.as_str()) {
+            let raw = parse_quality(v);
+            s.quality = match raw {
+                QualityPreset::Auto if s.max_bitrate_mbps == 45 => QualityPreset::Auto,
+                QualityPreset::High if s.max_bitrate_mbps == 80 => QualityPreset::High,
+                QualityPreset::Balanced if s.max_bitrate_mbps == 45 => QualityPreset::Balanced,
+                QualityPreset::DataSaver if s.max_bitrate_mbps == 15 => QualityPreset::DataSaver,
+                _ => QualityPreset::Custom,
+            };
+        }
+        if let Some(v) = map.get("fsr_enabled").and_then(|v| v.as_bool()) {
+            s.fsr_enabled = v;
+        }
+        if let Some(v) = map.get("filler_enabled").and_then(|v| v.as_bool()) {
+            s.filler_enabled = v;
+        }
+        if let Some(v) = map.get("microphone_enabled").and_then(|v| v.as_bool()) {
+            s.microphone_enabled = v;
+        }
+        if let Some(v) = map.get("microphone_muted").and_then(|v| v.as_bool()) {
+            s.microphone_muted = v;
+        }
+        if let Some(v) = map.get("audio_output_device").and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.audio_output_device = Some(trimmed.to_string());
+            }
+        }
+        if let Some(v) = map.get("audio_input_device").and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.audio_input_device = Some(trimmed.to_string());
+            }
+        }
+        if let Some(v) = map.get("fullscreen").and_then(|v| v.as_bool()) {
+            s.fullscreen = v;
+        }
+        if let Some(v) = map.get("vsync").and_then(|v| v.as_bool()) {
+            s.vsync = v;
+        }
+        if let Some(v) = map.get("show_hud").and_then(|v| v.as_bool()) {
+            s.show_hud = v;
+        }
+        if let Some(v) = map.get("hud_metrics") {
+            if let Ok(hm) = serde_json::from_value::<HudMetrics>(v.clone()) {
+                s.hud_metrics = hm;
+            }
+        }
+        if let Some(v) = map.get("keybinds") {
+            if let Ok(kb) = serde_json::from_value::<Keybinds>(v.clone()) {
+                s.keybinds = kb;
+            }
+        }
+        if let Some(v) = map.get("auto_prevent_inactivity").and_then(|v| v.as_bool()) {
+            s.auto_prevent_inactivity = v;
+        }
+        if let Some(v) = map.get("auto_disable_awdl").and_then(|v| v.as_bool()) {
+            s.auto_disable_awdl = v;
+        }
+        if let Some(v) = map.get("mouse_sense").and_then(|v| v.as_f64()) {
+            s.mouse_sense = (v as f32).clamp(0.2, 3.0);
+        }
+        if let Some(v) = map.get("brightness").and_then(|v| v.as_f64()) {
+            s.brightness = (v as f32).clamp(-0.5, 0.5);
+        }
+        if let Some(v) = map.get("contrast").and_then(|v| v.as_f64()) {
+            s.contrast = (v as f32).clamp(0.5, 1.5);
+        }
+        if let Some(v) = map.get("saturation").and_then(|v| v.as_f64()) {
+            s.saturation = (v as f32).clamp(0.0, 2.0);
+        }
+        Some(s)
     }
 
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
-            Ok(text) => serde_json::from_str::<SettingsJson>(&text)
-                .map(|j| Self::from_json(&j))
-                .unwrap_or_default(),
-            Err(_) => Self::default(),
+        let canonical = Self::path();
+        for p in Self::candidate_paths() {
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Some(loaded) = Self::parse_lenient(&text) {
+                    if p != canonical && !canonical.exists() {
+                        loaded.save();
+                    }
+                    return loaded;
+                }
+            }
         }
+        Self::default()
     }
 
     pub fn save(&self) {
@@ -1155,8 +1301,12 @@ impl SettingsFile {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                let bak = path.with_extension("json.bak");
+                let bak_tmp = path.with_extension("json.bak.tmp");
+                if std::fs::write(&bak_tmp, &text).is_ok() {
+                    let _ = std::fs::rename(&bak_tmp, &bak);
+                }
             }
         }
     }
@@ -1200,13 +1350,21 @@ impl SettingsFile {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SettingsJson {
+    #[serde(default = "default_bitrate")]
     max_bitrate_mbps: u32,
+    #[serde(default = "default_framerate")]
     max_framerate: u32,
+    #[serde(default = "default_auto_str")]
     resolution: String,
+    #[serde(default = "default_auto_str")]
     encoding: String,
+    #[serde(default = "default_auto_str")]
     quality: String,
+    #[serde(default)]
     fsr_enabled: bool,
+    #[serde(default)]
     filler_enabled: bool,
+    #[serde(default)]
     microphone_enabled: bool,
     #[serde(default)]
     microphone_muted: bool,
@@ -1214,6 +1372,7 @@ struct SettingsJson {
     audio_output_device: Option<String>,
     #[serde(default)]
     audio_input_device: Option<String>,
+    #[serde(default = "default_true")]
     fullscreen: bool,
     #[serde(default)]
     vsync: bool,
@@ -1227,9 +1386,13 @@ struct SettingsJson {
     auto_prevent_inactivity: bool,
     #[serde(default)]
     auto_disable_awdl: bool,
+    #[serde(default = "default_one")]
     mouse_sense: f32,
+    #[serde(default)]
     brightness: f32,
+    #[serde(default = "default_one")]
     contrast: f32,
+    #[serde(default = "default_one")]
     saturation: f32,
 }
 
@@ -3418,5 +3581,23 @@ mod tests {
         assert!(compiled.matches(KeyCode::Escape, ModifiersState::CONTROL));
         assert!(!compiled.matches(KeyCode::Escape, ModifiersState::empty()));
         assert!(!compiled.matches(KeyCode::Escape, ModifiersState::CONTROL | ModifiersState::SHIFT));
+    }
+
+    #[test]
+    fn settings_lenient_loader_preserves_valid_fields_across_schema_changes() {
+        let partial = r#"{"max_bitrate_mbps": 75, "vsync": true, "auto_disable_awdl": true, "unknown_future_field": [1,2,3]}"#;
+        let sf = SettingsFile::parse_lenient(partial).expect("partial settings");
+        assert_eq!(sf.max_bitrate_mbps, 75);
+        assert!(sf.vsync);
+        assert!(sf.auto_disable_awdl);
+        assert!(sf.fullscreen);
+        assert_eq!(sf.max_framerate, 120);
+
+        let corrupted_one_field = r#"{"max_bitrate_mbps": 55, "max_framerate": "bad-type", "resolution": "W1600", "vsync": true}"#;
+        let sf2 = SettingsFile::parse_lenient(corrupted_one_field).expect("recovered settings");
+        assert_eq!(sf2.max_bitrate_mbps, 55);
+        assert_eq!(sf2.resolution, ResolutionPreset::W1600);
+        assert!(sf2.vsync);
+        assert_eq!(sf2.max_framerate, 120);
     }
 }

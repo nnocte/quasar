@@ -271,6 +271,31 @@ pub fn content_rect(win_w: f64, win_h: f64, stream_w: u32, stream_h: u32) -> (f6
     }
 }
 
+pub fn normalize_cursor_pos(
+    lx: f64,
+    ly: f64,
+    win_w: f64,
+    win_h: f64,
+    stream_w: u32,
+    stream_h: u32,
+) -> (f64, f64) {
+    let (rx, ry, rw, rh) = content_rect(win_w, win_h, stream_w, stream_h);
+    // WHY: macOS screen cursor coordinates span [0, W-1] x [0, H-1]; dividing by (span - 1) ensures
+    // bottom/right screen edges reach exact 1.0 for MOBA/RTS edge-panning at 1600p/4K.
+    let norm_axis = |pos: f64, origin: f64, span: f64| -> f64 {
+        let rel = pos - origin;
+        if rel <= 0.5 {
+            return 0.0;
+        }
+        let max_coord = (span - 1.0).max(1.0);
+        if rel >= max_coord - 0.5 {
+            return 1.0;
+        }
+        (rel / max_coord).clamp(0.0, 1.0)
+    };
+    (norm_axis(lx, rx, rw), norm_axis(ly, ry, rh))
+}
+
 pub struct GamepadThread {
     pub stop: Arc<AtomicBool>,
     pub handle: Option<std::thread::JoinHandle<()>>,
@@ -455,5 +480,20 @@ mod tests {
             released.push(m);
         }
         assert_eq!(released.len(), 3);
+    }
+
+    #[test]
+    fn normalize_cursor_pos_hits_exact_edges_at_1600p_and_letterboxed_1080p() {
+        let (x0, y0) = normalize_cursor_pos(0.0, 0.0, 1312.0, 820.0, 2560, 1600);
+        assert_eq!((x0, y0), (0.0, 0.0));
+        let (x1, y1) = normalize_cursor_pos(1311.0, 819.0, 1312.0, 820.0, 2560, 1600);
+        assert_eq!((x1, y1), (1.0, 1.0));
+        let (cx, cy) = normalize_cursor_pos(655.5, 409.5, 1312.0, 820.0, 2560, 1600);
+        assert!((cx - 0.5).abs() < 1e-6 && (cy - 0.5).abs() < 1e-6);
+
+        let (_, top_lb) = normalize_cursor_pos(656.0, 20.0, 1312.0, 820.0, 1920, 1080);
+        let (_, bot_lb) = normalize_cursor_pos(656.0, 819.0, 1312.0, 820.0, 1920, 1080);
+        assert_eq!(top_lb, 0.0);
+        assert_eq!(bot_lb, 1.0);
     }
 }

@@ -656,14 +656,40 @@ impl TokenStore {
     }
 
     fn file_path() -> std::path::PathBuf {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                    .join(".local")
-                    .join("share")
-            });
-        base.join("quasar").join("session.json")
+        let home = if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            std::path::PathBuf::from(h)
+        } else {
+            #[cfg(unix)]
+            {
+                let mut found = std::path::PathBuf::new();
+                unsafe {
+                    let pw = libc::getpwuid(libc::getuid());
+                    if !pw.is_null() && !(*pw).pw_dir.is_null() {
+                        if let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_dir).to_str() {
+                            if !s.is_empty() {
+                                found = std::path::PathBuf::from(s);
+                            }
+                        }
+                    }
+                }
+                found
+            }
+            #[cfg(not(unix))]
+            {
+                std::path::PathBuf::new()
+            }
+        };
+        let canonical = home.join(".local").join("share").join("quasar").join("session.json");
+        if canonical.exists() {
+            return canonical;
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let xdg_path = std::path::PathBuf::from(xdg).join("quasar").join("session.json");
+            if xdg_path.exists() {
+                return xdg_path;
+            }
+        }
+        canonical
     }
 
     fn save_file(json: &str) -> Result<(), String> {

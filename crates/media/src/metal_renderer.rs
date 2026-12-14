@@ -355,7 +355,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     type RendererResult<T> = Result<T, String>;
 
-    const CACHE_FLUSH_EVERY: u64 = 90;
+    const CACHE_FLUSH_EVERY: u64 = 16;
 
     impl MetalRenderer {
         pub fn new() -> RendererResult<Self> {
@@ -444,7 +444,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(if vsync { 3 } else { 2 });
+            layer.set_maximum_drawable_count(3);
 
             Ok(Self {
                 device,
@@ -573,7 +573,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
         // WHY: run cache cleanup after commit so GPU work starts immediately.
         fn post_commit_maintenance(&mut self) {
-            while self.retained_cv_textures.len() > 8 {
+            while self.retained_cv_textures.len() > 6 {
                 if let Some(old) = self.retained_cv_textures.pop_front() {
                     release(old.cast());
                 }
@@ -986,13 +986,13 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
             self.prev_target_ts = target_ts;
 
-            let margin = (self.refresh_interval_s * 0.25)
-                .clamp(0.0014, 0.0036)
+            let margin = (self.refresh_interval_s * 0.28)
+                .clamp(0.0020, 0.0046)
                 .min(self.refresh_interval_s * 0.40);
             let wait_s = (target_ts - margin - now_ca).max(0.0);
             let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
-            let trim_min_age = if self.consecutive_depth2 >= 20 {
-                Some(Duration::from_millis(4))
+            let trim_min_age = if self.consecutive_depth2 >= 4 {
+                Some(Duration::from_millis(3))
             } else {
                 None
             };
@@ -1002,11 +1002,13 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 .take_for_vsync(deadline, self.high_rate_mode, trim_min_age, &self.stop);
 
             if frame.is_some() || pushed > 0 {
-                self.ema_pushed = self.ema_pushed * 0.90 + (pushed as f64) * 0.10;
-                if !self.high_rate_mode && self.ema_pushed > 1.25 {
+                self.ema_pushed = self.ema_pushed * 0.94 + (pushed as f64) * 0.06;
+                if !self.high_rate_mode && self.ema_pushed > 1.30 {
                     self.high_rate_mode = true;
-                } else if self.high_rate_mode && self.ema_pushed < 1.10 {
+                    self.slot.set_vsync_late_latch(true);
+                } else if self.high_rate_mode && self.ema_pushed < 1.05 {
                     self.high_rate_mode = false;
+                    self.slot.set_vsync_late_latch(false);
                 }
             }
             if remaining > 0 {

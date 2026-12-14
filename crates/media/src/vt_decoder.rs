@@ -30,6 +30,7 @@ pub struct FrameSlot {
     condvar: Condvar,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     vsync_mode: AtomicBool,
+    vsync_late_latch: AtomicBool,
     wake_pending: AtomicBool,
     has_pending: AtomicBool,
     pub decoded: AtomicU64,
@@ -51,6 +52,7 @@ impl FrameSlot {
             condvar: Condvar::new(),
             notify: Mutex::new(None),
             vsync_mode: AtomicBool::new(false),
+            vsync_late_latch: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             has_pending: AtomicBool::new(false),
             decoded: AtomicU64::new(0),
@@ -67,6 +69,9 @@ impl FrameSlot {
         {
             let mut inner = self.inner.lock().unwrap();
             self.vsync_mode.store(enabled, Ordering::Release);
+            if !enabled {
+                self.vsync_late_latch.store(false, Ordering::Relaxed);
+            }
             if enabled {
                 if let Some(frame) = inner.latest.take() {
                     self.has_pending.store(false, Ordering::Release);
@@ -89,6 +94,10 @@ impl FrameSlot {
             release_frame(&old);
         }
         self.condvar.notify_all();
+    }
+
+    pub fn set_vsync_late_latch(&self, enabled: bool) {
+        self.vsync_late_latch.store(enabled, Ordering::Relaxed);
     }
 
     pub fn wake_vsync(&self) {
@@ -118,7 +127,9 @@ impl FrameSlot {
                 release_frame(&old);
                 self.dropped_stale.fetch_add(1, Ordering::Relaxed);
             }
-            self.condvar.notify_one();
+            if !self.vsync_late_latch.load(Ordering::Relaxed) {
+                self.condvar.notify_one();
+            }
             return;
         }
         let replaced = {

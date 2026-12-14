@@ -27,9 +27,7 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-#[cfg(not(target_os = "macos"))]
-use winit::window::Fullscreen;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const OVERLAY_QUALITY_PRESETS: [(QualityPreset, &str, u32); 4] = [
     (QualityPreset::Auto, "Auto", 45),
@@ -852,21 +850,20 @@ fn screen_max_refresh_hz(window: &Window) -> f32 {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_game_presentation_options(active: bool, native_fullscreen: bool) {
-    use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
-    use objc2_foundation::{MainThreadMarker, NSOperatingSystemVersion, NSProcessInfo};
+static STREAM_FULLSCREEN_GAME_OPTS: AtomicBool = AtomicBool::new(false);
 
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
-    if !active {
-        app.setPresentationOptions(NSApplicationPresentationOptions::Default);
-        return;
-    }
-    // WHY: HideDock + HideMenuBar completely disables top title/menu rollover and fast-swipe Dock reveal.
+#[cfg(target_os = "macos")]
+static ORIG_WILL_USE_FS_OPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+fn game_presentation_options(include_fullscreen: bool) -> objc2_app_kit::NSApplicationPresentationOptions {
+    use objc2_app_kit::NSApplicationPresentationOptions;
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+
     let mut opts = NSApplicationPresentationOptions::HideDock
         | NSApplicationPresentationOptions::HideMenuBar
         | NSApplicationPresentationOptions::DisableCursorLocationAssistance;
-    if native_fullscreen && app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
+    if include_fullscreen {
         opts |= NSApplicationPresentationOptions::FullScreen;
     }
     let os27 = NSOperatingSystemVersion {
@@ -878,44 +875,111 @@ fn apply_game_presentation_options(active: bool, native_fullscreen: bool) {
         // WHY: NSApplicationPresentationDisableScreenCornerInteractions (1 << 15) blocks Hot Corners on macOS 27+.
         opts = NSApplicationPresentationOptions::from_bits_retain(opts.bits() | (1 << 15));
     }
-    app.setPresentationOptions(opts);
+    opts
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C-unwind" fn hooked_will_use_fs_presentation_options(
+    this: *mut objc2::runtime::AnyObject,
+    cmd: objc2::runtime::Sel,
+    win: *mut objc2::runtime::AnyObject,
+    proposed: usize,
+) -> usize {
+    if STREAM_FULLSCREEN_GAME_OPTS.load(Ordering::Acquire) {
+        return game_presentation_options(true).bits();
+    }
+    let orig_addr = ORIG_WILL_USE_FS_OPTS.load(Ordering::Acquire);
+    if orig_addr != 0 {
+        let orig: unsafe extern "C-unwind" fn(
+            *mut objc2::runtime::AnyObject,
+            objc2::runtime::Sel,
+            *mut objc2::runtime::AnyObject,
+            usize,
+        ) -> usize = std::mem::transmute(orig_addr);
+        return orig(this, cmd, win, proposed);
+    }
+    proposed
+}
+
+#[cfg(target_os = "macos")]
+fn install_fullscreen_presentation_hook(window: &Window) {
+    use objc2::ffi::{class_getInstanceMethod, method_getImplementation, method_setImplementation, object_getClass};
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::sel;
+    use objc2_app_kit::NSView;
+    use std::sync::Once;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    static HOOK_ONCE: Once = Once::new();
+    HOOK_ONCE.call_once(|| {
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+        let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+        let Some(ns_win) = content_view.window() else { return };
+        let Some(delegate) = ns_win.delegate() else { return };
+        let del_ptr: *const AnyObject = objc2::rc::Retained::as_ptr(&delegate).cast();
+        unsafe {
+            let cls = object_getClass(del_ptr);
+            if cls.is_null() {
+                return;
+            }
+            let method = class_getInstanceMethod(cls, sel!(window:willUseFullScreenPresentationOptions:));
+            if method.is_null() {
+                return;
+            }
+            let Some(orig) = method_getImplementation(method) else {
+                return;
+            };
+            ORIG_WILL_USE_FS_OPTS.store(orig as usize, Ordering::Release);
+            let new_imp: Imp = std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> usize,
+                Imp,
+            >(hooked_will_use_fs_presentation_options);
+            method_setImplementation(method, new_imp);
+            log::info!("[window] native fullscreen game presentation hook installed");
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn apply_game_presentation_options(active: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if !active {
+        if !app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
+            app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+        }
+        return;
+    }
+    if app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
+        app.setPresentationOptions(game_presentation_options(true));
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn enter_stream_fullscreen(window: &Window) -> bool {
-    use winit::platform::macos::WindowExtMacOS;
-
-    window.set_borderless_game(true);
+    install_fullscreen_presentation_hook(window);
+    STREAM_FULLSCREEN_GAME_OPTS.store(true, Ordering::Release);
     if window.fullscreen().is_some() {
-        apply_game_presentation_options(true, true);
+        apply_game_presentation_options(true);
         return true;
     }
-    let entered = window.set_simple_fullscreen(true);
-    if entered {
-        window.set_has_shadow(false);
-        apply_game_presentation_options(true, false);
-        window.focus_window();
-    }
-    entered
+    // WHY: native macOS Fullscreen Space keeps Direct-to-Display scanout and Game Mode while our hook locks HideDock + HideMenuBar.
+    let monitor = window.current_monitor();
+    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+    true
 }
 
 #[cfg(target_os = "macos")]
 fn exit_stream_fullscreen(window: &Window) {
-    use winit::platform::macos::WindowExtMacOS;
-
-    let was_simple = window.simple_fullscreen();
-    if was_simple {
-        window.set_simple_fullscreen(false);
-    }
+    STREAM_FULLSCREEN_GAME_OPTS.store(false, Ordering::Release);
     if window.fullscreen().is_some() {
         window.set_fullscreen(None);
     }
-    window.set_has_shadow(true);
-    window.set_borderless_game(false);
-    apply_game_presentation_options(false, false);
-    if was_simple {
-        apply_full_visible_window_frame(window);
-    }
+    apply_game_presentation_options(false);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -924,7 +988,7 @@ fn screen_max_refresh_hz(_window: &Window) -> f32 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_game_presentation_options(_active: bool, _native_fullscreen: bool) {}
+fn apply_game_presentation_options(_active: bool) {}
 
 #[cfg(not(target_os = "macos"))]
 fn enter_stream_fullscreen(window: &Window) -> bool {
@@ -3489,11 +3553,6 @@ impl App {
         let keybind_defs = settings.keybinds.clone();
         let keybinds = keybind_defs.compile();
 
-        let fullscreen_active = if settings.fullscreen {
-            enter_stream_fullscreen(&window)
-        } else {
-            false
-        };
         window.set_ime_allowed(false);
         if let Some(egui_state) = self.egui_state.as_mut() {
             egui_state.set_allow_ime(false);
@@ -3502,9 +3561,6 @@ impl App {
         let mut renderer = match MetalRenderer::new_with_vsync(settings.vsync) {
             Ok(r) => r,
             Err(e) => {
-                if fullscreen_active {
-                    exit_stream_fullscreen(&window);
-                }
                 eprintln!("[present] renderer failed: {e}");
                 return;
             }
@@ -3543,6 +3599,11 @@ impl App {
             &server_name,
         );
         let phys = window.inner_size();
+        let fullscreen_active = if settings.fullscreen {
+            enter_stream_fullscreen(&window)
+        } else {
+            false
+        };
         let refresh_hz = screen_max_refresh_hz(&window);
 
         parts.input.send_event(cursor_missed());
@@ -4098,29 +4159,37 @@ impl App {
     }
 
     fn sync_cursor_grab_and_shape(&mut self, event_loop: &ActiveEventLoop, force: bool) {
-        let Some(window) = self.window.clone() else { return };
-        let (cur_gen, visible, focused, was_locked, overlay_active) = {
+        let (cur_gen, visible, focused, was_locked, overlay_active, unchanged) = {
             let Some(st) = &self.streaming else { return };
+            let cur_gen = st.parts.cursor_generation.load(Ordering::Acquire);
             (
-                st.parts.cursor_generation.load(Ordering::Acquire),
+                cur_gen,
                 st.parts.cursor_visible.load(Ordering::Acquire),
                 st.window_focused,
                 st.cursor_locked,
                 st.session_overlay_open || st.inactivity_overlay_visible,
+                st.last_cursor_gen == cur_gen,
             )
         };
 
         let want_locked = !visible && focused && !overlay_active;
+        if want_locked == was_locked && !overlay_active && unchanged && !force {
+            return;
+        }
+        let Some(window) = self.window.clone() else { return };
+
         if want_locked != was_locked {
             if want_locked {
-                let sz = window.inner_size();
-                let center = PhysicalPosition::new(sz.width as f64 / 2.0, sz.height as f64 / 2.0);
-                let _ = window.set_cursor_position(center);
                 let locked_ok = window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
                 window.set_cursor_visible(false);
                 if let Some(st) = self.streaming.as_mut() {
                     st.cursor_locked = locked_ok;
-                    st.last_physical = (center.x, center.y);
+                    if !locked_ok {
+                        let sz = window.inner_size();
+                        let center = PhysicalPosition::new(sz.width as f64 / 2.0, sz.height as f64 / 2.0);
+                        let _ = window.set_cursor_position(center);
+                        st.last_physical = (center.x, center.y);
+                    }
                     st.kb_mouse.rel_remainder = (0.0, 0.0);
                 }
             } else {
@@ -4141,7 +4210,6 @@ impl App {
             return;
         }
 
-        let unchanged = self.streaming.as_ref().map(|st| st.last_cursor_gen == cur_gen).unwrap_or(true);
         if unchanged && !force {
             return;
         }
@@ -4963,11 +5031,7 @@ impl App {
                     }
                     if cursor_visible {
                         let (sw, sh) = st.presenter.stream_dims().unwrap_or(st.stream_dims);
-                        let (rx, ry, rw, rh) = input::content_rect(win_w, win_h, sw, sh);
-                        let norm = (
-                            ((logical.x - rx) / rw.max(1.0)).clamp(0.0, 1.0),
-                            ((logical.y - ry) / rh.max(1.0)).clamp(0.0, 1.0),
-                        );
+                        let norm = input::normalize_cursor_pos(logical.x, logical.y, win_w, win_h, sw, sh);
                         let movement = (
                             logical.x - st.last_physical.0 / scale,
                             logical.y - st.last_physical.1 / scale,
@@ -5014,7 +5078,7 @@ impl App {
                     let sender = st.parts.input.clone();
                     if focused {
                         if st.fullscreen_active {
-                            apply_game_presentation_options(true, window.fullscreen().is_some());
+                            apply_game_presentation_options(true);
                         }
                         st.parts.slot.force_reset.store(true, Ordering::Relaxed);
                     } else {

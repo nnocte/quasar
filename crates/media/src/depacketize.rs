@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpHeader {
     pub payload_type: u8,
@@ -40,25 +42,13 @@ struct BufferedPacket {
     payload: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ReorderQueue {
     expected_seq: Option<u16>,
     last_in_order_ts: Option<u32>,
     slots: Vec<Option<BufferedPacket>>,
     buffered_count: usize,
     gap_origin_ts: Option<u32>,
-}
-
-impl Default for ReorderQueue {
-    fn default() -> Self {
-        Self {
-            expected_seq: None,
-            last_in_order_ts: None,
-            slots: (0..REORDER_WINDOW).map(|_| None).collect(),
-            buffered_count: 0,
-            gap_origin_ts: None,
-        }
-    }
 }
 
 enum OrderedItem<'a> {
@@ -68,6 +58,13 @@ enum OrderedItem<'a> {
 }
 
 impl ReorderQueue {
+    #[inline]
+    fn ensure_slots(&mut self) {
+        if self.slots.len() < REORDER_WINDOW {
+            self.slots.resize_with(REORDER_WINDOW, || None);
+        }
+    }
+
     fn push<'a, F>(&mut self, header: RtpHeader, payload: &'a [u8], mut deliver: F)
     where
         F: FnMut(OrderedItem<'a>),
@@ -87,15 +84,18 @@ impl ReorderQueue {
             self.expected_seq = Some(expected.wrapping_add(1));
             self.last_in_order_ts = Some(header.timestamp);
             deliver(OrderedItem::Borrowed(header, payload));
-            self.drain_ready(&mut deliver);
-            if self.buffered_count == 0 {
-                self.gap_origin_ts = None;
+            if self.buffered_count > 0 {
+                self.drain_ready(&mut deliver);
+                if self.buffered_count == 0 {
+                    self.gap_origin_ts = None;
+                }
             }
             return;
         }
 
         let offset = diff as usize;
         if offset < REORDER_WINDOW {
+            self.ensure_slots();
             let idx = (header.sequence as usize) & (REORDER_WINDOW - 1);
             let already = self.slots[idx]
                 .as_ref()
@@ -127,6 +127,9 @@ impl ReorderQueue {
     where
         F: FnMut(OrderedItem<'a>),
     {
+        if self.slots.is_empty() {
+            return;
+        }
         while let Some(exp) = self.expected_seq {
             let idx = (exp as usize) & (REORDER_WINDOW - 1);
             let matches = self.slots[idx]
@@ -148,6 +151,9 @@ impl ReorderQueue {
     where
         F: FnMut(OrderedItem<'a>),
     {
+        if self.slots.is_empty() {
+            return;
+        }
         let Some(mut cur) = self.expected_seq else { return };
         let mut target_seq = None;
         let gap_ts = self.gap_origin_ts;
@@ -188,7 +194,7 @@ impl ReorderQueue {
     }
 
     fn refresh_gap_origin(&mut self) {
-        if self.buffered_count == 0 {
+        if self.buffered_count == 0 || self.slots.is_empty() {
             self.gap_origin_ts = None;
             return;
         }
@@ -207,7 +213,9 @@ impl ReorderQueue {
     }
 
     fn clear_all(&mut self) {
-        self.slots.fill(None);
+        if !self.slots.is_empty() {
+            self.slots.fill(None);
+        }
         self.buffered_count = 0;
         self.gap_origin_ts = None;
     }
@@ -226,7 +234,7 @@ pub struct H264Assembler {
     fu_offset: Option<(usize, u8)>,
     frame_has_slice: bool,
     frame_is_key: bool,
-    ready: Vec<AccessUnit>,
+    ready: VecDeque<AccessUnit>,
 }
 
 impl H264Assembler {
@@ -245,19 +253,11 @@ impl H264Assembler {
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
         });
         self.reorder = reorder;
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -282,7 +282,7 @@ impl H264Assembler {
                 self.cancel_open_fu();
                 if self.frame_has_slice {
                     if let Some(au) = self.flush(header.timestamp) {
-                        self.ready.push(au);
+                        self.ready.push_back(au);
                     }
                 } else {
                     self.current_buf.clear();
@@ -374,7 +374,7 @@ impl H264Assembler {
         if header.marker {
             self.cancel_open_fu();
             if let Some(au) = self.flush(header.timestamp) {
-                self.ready.push(au);
+                self.ready.push_back(au);
             }
         }
     }
@@ -448,7 +448,7 @@ pub struct HevcAssembler {
     fu_offset: Option<(usize, u8)>,
     frame_has_slice: bool,
     frame_is_key: bool,
-    ready: Vec<AccessUnit>,
+    ready: VecDeque<AccessUnit>,
 }
 
 fn hevc_nal_type(nal: &[u8]) -> u8 {
@@ -475,19 +475,11 @@ impl HevcAssembler {
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
         });
         self.reorder = reorder;
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -512,7 +504,7 @@ impl HevcAssembler {
                 self.cancel_open_fu();
                 if self.frame_has_slice {
                     if let Some(au) = self.flush(header.timestamp) {
-                        self.ready.push(au);
+                        self.ready.push_back(au);
                     }
                 } else {
                     self.current_buf.clear();
@@ -612,7 +604,7 @@ impl HevcAssembler {
         if header.marker {
             self.cancel_open_fu();
             if let Some(au) = self.flush(header.timestamp) {
-                self.ready.push(au);
+                self.ready.push_back(au);
             }
         }
     }
@@ -1033,7 +1025,7 @@ pub struct Av1Assembler {
     pending_fragment: Option<Vec<u8>>,
     frame_started: bool,
     frame_is_key: bool,
-    ready: Vec<Av1AccessUnit>,
+    ready: VecDeque<Av1AccessUnit>,
 }
 
 impl Av1Assembler {
@@ -1055,19 +1047,11 @@ impl Av1Assembler {
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
         });
         self.reorder = reorder;
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     pub fn drain_extra(&mut self) -> Option<Av1AccessUnit> {
-        if self.ready.is_empty() {
-            None
-        } else {
-            Some(self.ready.remove(0))
-        }
+        self.ready.pop_front()
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -1087,14 +1071,14 @@ impl Av1Assembler {
         if let Some(ts) = self.current_ts {
             if ts != header.timestamp && self.frame_started {
                 if let Some(done) = self.take_frame(header.timestamp) {
-                    self.ready.push(done);
+                    self.ready.push_back(done);
                 }
             }
         }
         self.ingest(header, payload);
         if header.marker {
             if let Some(done) = self.take_frame(header.timestamp) {
-                self.ready.push(done);
+                self.ready.push_back(done);
             }
         }
     }
@@ -1418,5 +1402,14 @@ mod tests {
         let au = a.push(&hdr(false, 1000, 4), &[0x7C, 0x05, 0x03, 0x04]).expect("recovered large IDR");
         assert_eq!(a.loss_drops, 0);
         assert!(au.is_keyframe);
+    }
+
+    #[test]
+    fn in_order_packets_never_allocate_reorder_slots() {
+        let mut a = HevcAssembler::new();
+        for seq in 1..=200u16 {
+            let _ = a.push(&hdr(seq % 10 == 0, (seq as u32 / 10) * 1500, seq), &[0x02, 0x01, 0xAA, 0xBB]);
+        }
+        assert_eq!(a.reorder.slots.capacity(), 0);
     }
 }
