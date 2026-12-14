@@ -49,6 +49,7 @@ use webrtc::runtime::{
 };
 
 pub type LogFn = Arc<dyn Fn(String) + Send + Sync>;
+pub type CursorNotifySlot = Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 #[cfg(unix)]
 fn apply_realtime_socket_opts(fd: std::os::unix::io::RawFd, is_ipv6: bool, rcv_target: Option<usize>, snd_target: Option<usize>) {
@@ -523,6 +524,7 @@ pub struct SessionInner {
     cursor: Arc<StdMutex<CursorShared>>,
     pub cursor_visible: Arc<AtomicBool>,
     pub cursor_generation: Arc<AtomicU64>,
+    cursor_notify: CursorNotifySlot,
     controller_ids: Arc<StdMutex<HashMap<String, u64>>>,
     slot: Arc<FrameSlot>,
     audio_out: StdMutex<Option<AudioOutput>>,
@@ -764,7 +766,7 @@ impl PtsUnwrapper {
     }
 }
 
-const MAX_DECODE_QUEUE: usize = 6;
+const MAX_DECODE_QUEUE: usize = 12;
 
 enum DecodeParams {
     H264 { sps: Vec<u8>, pps: Vec<u8> },
@@ -784,64 +786,109 @@ enum DecodeWork {
     Shutdown,
 }
 
+struct DecodeQueueState {
+    items: VecDeque<DecodeWork>,
+    closed: bool,
+    need_keyframe: bool,
+    has_decoder_or_params: bool,
+}
+
 struct DecodeQueue {
-    state: StdMutex<(VecDeque<DecodeWork>, bool)>,
+    state: StdMutex<DecodeQueueState>,
     ready: Condvar,
-    need_keyframe: AtomicBool,
     decoder_ready: AtomicBool,
+    cached_params_gen: AtomicU64,
 }
 
 impl DecodeQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: StdMutex::new((VecDeque::with_capacity(MAX_DECODE_QUEUE + 1), false)),
+            state: StdMutex::new(DecodeQueueState {
+                items: VecDeque::with_capacity(MAX_DECODE_QUEUE + 1),
+                closed: false,
+                need_keyframe: true,
+                has_decoder_or_params: false,
+            }),
             ready: Condvar::new(),
-            need_keyframe: AtomicBool::new(true),
             decoder_ready: AtomicBool::new(false),
+            cached_params_gen: AtomicU64::new(0),
         })
     }
 
-    fn push_frame(&self, frame: DecodeWork, is_keyframe: bool, kf_tx: &mpsc::Sender<&'static str>) {
-        if !is_keyframe && self.need_keyframe.load(Ordering::Acquire) {
+    fn push_frame(
+        &self,
+        frame: DecodeWork,
+        is_keyframe: bool,
+        has_params: bool,
+        kf_tx: &mpsc::Sender<&'static str>,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.closed {
+            return;
+        }
+        if has_params {
+            guard.has_decoder_or_params = true;
+        }
+        if is_keyframe {
+            guard.items.clear();
+            guard.items.push_back(frame);
+            // WHY: clear need_keyframe under the lock so P-frames immediately following this IDR are never dropped or locked out.
+            if guard.has_decoder_or_params || self.decoder_ready.load(Ordering::Acquire) {
+                guard.need_keyframe = false;
+            }
+            drop(guard);
+            self.ready.notify_one();
+            return;
+        }
+        if guard.need_keyframe {
+            drop(guard);
             let _ = kf_tx.try_send("waiting for keyframe");
             return;
         }
-        let mut guard = self.state.lock().unwrap();
-        if guard.1 {
-            return;
-        }
-        if is_keyframe {
-            guard.0.clear();
-            guard.0.push_back(frame);
-        } else if guard.0.len() >= MAX_DECODE_QUEUE {
-            guard.0.clear();
-            self.need_keyframe.store(true, Ordering::Release);
+        if guard.items.len() >= MAX_DECODE_QUEUE {
+            guard.items.clear();
+            guard.need_keyframe = true;
             drop(guard);
             let _ = kf_tx.try_send("decode queue overflow");
             return;
-        } else {
-            guard.0.push_back(frame);
         }
+        guard.items.push_back(frame);
         drop(guard);
         self.ready.notify_one();
     }
 
+    fn request_keyframe_and_clear(&self, reset_decoder_ready: bool) {
+        let mut guard = self.state.lock().unwrap();
+        guard.items.clear();
+        guard.need_keyframe = true;
+        if reset_decoder_ready {
+            self.decoder_ready.store(false, Ordering::Release);
+        }
+    }
+
+    fn mark_decoder_ready(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.has_decoder_or_params = true;
+        guard.need_keyframe = false;
+        self.decoder_ready.store(true, Ordering::Release);
+    }
+
     fn push_reset(&self) {
         let mut guard = self.state.lock().unwrap();
-        if guard.1 {
+        if guard.closed {
             return;
         }
-        guard.0.clear();
-        guard.0.push_back(DecodeWork::ForceReset);
+        guard.items.clear();
+        guard.items.push_back(DecodeWork::ForceReset);
         drop(guard);
         self.ready.notify_one();
     }
 
     fn shutdown(&self) {
         let mut guard = self.state.lock().unwrap();
-        guard.1 = true;
-        guard.0.clear();
-        guard.0.push_back(DecodeWork::Shutdown);
+        guard.closed = true;
+        guard.items.clear();
+        guard.items.push_back(DecodeWork::Shutdown);
         drop(guard);
         self.ready.notify_all();
     }
@@ -849,10 +896,10 @@ impl DecodeQueue {
     fn pop(&self) -> DecodeWork {
         let mut guard = self.state.lock().unwrap();
         loop {
-            if let Some(item) = guard.0.pop_front() {
+            if let Some(item) = guard.items.pop_front() {
                 return item;
             }
-            if guard.1 {
+            if guard.closed {
                 return DecodeWork::Shutdown;
             }
             guard = self.ready.wait(guard).unwrap();
@@ -883,12 +930,16 @@ fn run_vt_decode_worker(
                     last_decoded_seen = decoded_now;
                     last_decode_progress = Instant::now();
                 }
-                if decoder.is_some() && last_decode_progress.elapsed() < Duration::from_millis(500) {
+                if decoder.is_some()
+                    && !inner.slot.fatal_error.load(Ordering::Acquire)
+                    && last_decode_progress.elapsed() < Duration::from_millis(500)
+                {
                     inner.log("[vt] focus reset skipped (decoder healthy)".to_string());
                 } else {
                     decoder = None;
-                    queue.decoder_ready.store(false, Ordering::Release);
-                    queue.need_keyframe.store(true, Ordering::Release);
+                    inner.slot.fatal_error.store(false, Ordering::Release);
+                    inner.slot.consecutive_errors.store(0, Ordering::Relaxed);
+                    queue.request_keyframe_and_clear(true);
                     let _ = kf_tx.try_send("focus reset");
                 }
             }
@@ -906,18 +957,33 @@ fn run_vt_decode_worker(
                 }
                 if let Some(p) = params {
                     cached_params = Some(p);
+                    queue.cached_params_gen.store(params_gen, Ordering::Release);
+                }
+                let async_fatal = inner.slot.fatal_error.swap(false, Ordering::AcqRel)
+                    || inner.slot.consecutive_errors.load(Ordering::Relaxed) >= 15;
+                if async_fatal && decoder.is_some() {
+                    inner.log("[vt] resetting decoder after fatal/consecutive callback errors".to_string());
+                    decoder = None;
+                    inner.slot.consecutive_errors.store(0, Ordering::Relaxed);
+                    if !is_keyframe {
+                        queue.request_keyframe_and_clear(true);
+                        let _ = kf_tx.try_send("vt callback recovery");
+                        continue;
+                    }
+                    queue.decoder_ready.store(false, Ordering::Release);
                 }
                 if is_keyframe && decoder.is_some() && params_gen != active_params_gen {
                     decoder = None;
                     queue.decoder_ready.store(false, Ordering::Release);
-                    queue.need_keyframe.store(true, Ordering::Release);
                 }
                 if decoder.is_none() {
-                    if queue.need_keyframe.load(Ordering::Acquire) && !is_keyframe {
+                    if !is_keyframe {
+                        queue.request_keyframe_and_clear(true);
                         let _ = kf_tx.try_send("waiting for keyframe");
                         continue;
                     }
                     let Some(p) = cached_params.as_ref() else {
+                        queue.request_keyframe_and_clear(true);
                         let _ = kf_tx.try_send("missing parameter sets");
                         continue;
                     };
@@ -942,11 +1008,12 @@ fn run_vt_decode_worker(
                             });
                             active_params_gen = params_gen;
                             decoder = Some(d);
-                            queue.decoder_ready.store(true, Ordering::Release);
-                            queue.need_keyframe.store(false, Ordering::Release);
+                            inner.slot.consecutive_errors.store(0, Ordering::Relaxed);
+                            queue.mark_decoder_ready();
                         }
                         Err(e) => {
                             inner.log(format!("[vt] session create failed: {e}"));
+                            queue.request_keyframe_and_clear(true);
                             let _ = kf_tx.try_send("session create failed");
                             continue;
                         }
@@ -958,8 +1025,9 @@ fn run_vt_decode_worker(
                         inner.log(format!("[vt] decode error: {e} (fatal={fatal})"));
                         if fatal {
                             decoder = None;
-                            queue.decoder_ready.store(false, Ordering::Release);
-                            queue.need_keyframe.store(true, Ordering::Release);
+                            queue.request_keyframe_and_clear(true);
+                        } else if is_keyframe {
+                            queue.request_keyframe_and_clear(false);
                         }
                         let _ = kf_tx.try_send("decode error");
                     }
@@ -1016,7 +1084,6 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     };
 
     let mut pts_unwrapper = PtsUnwrapper::new();
-    let mut last_sent_params_gen: u64 = 0;
     let mut last_errors_seen: u64 = 0;
     let mut last_loss_seen: u64 = 0;
     let mut pkt_count: u64 = 0;
@@ -1060,22 +1127,20 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 }
                 let mut next_au = first;
                 while let Some(au) = next_au {
-                    let want_params = a.params_generation != last_sent_params_gen
+                    let want_params = a.params_generation != decode_queue.cached_params_gen.load(Ordering::Acquire)
                         || !decode_queue.decoder_ready.load(Ordering::Acquire);
                     let params = if want_params {
                         match (&a.sps, &a.pps) {
-                            (Some(sps), Some(pps)) => {
-                                last_sent_params_gen = a.params_generation;
-                                Some(DecodeParams::H264 {
-                                    sps: sps.clone(),
-                                    pps: pps.clone(),
-                                })
-                            }
+                            (Some(sps), Some(pps)) => Some(DecodeParams::H264 {
+                                sps: sps.clone(),
+                                pps: pps.clone(),
+                            }),
                             _ => None,
                         }
                     } else {
                         None
                     };
+                    let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
                     decode_queue.push_frame(
@@ -1087,6 +1152,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                             params,
                         },
                         is_key,
+                        has_params,
                         &kf_tx,
                     );
                     next_au = a.drain_extra();
@@ -1100,23 +1166,21 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 }
                 let mut next_au = first;
                 while let Some(au) = next_au {
-                    let want_params = a.params_generation != last_sent_params_gen
+                    let want_params = a.params_generation != decode_queue.cached_params_gen.load(Ordering::Acquire)
                         || !decode_queue.decoder_ready.load(Ordering::Acquire);
                     let params = if want_params {
                         match (&a.vps, &a.sps, &a.pps) {
-                            (Some(vps), Some(sps), Some(pps)) => {
-                                last_sent_params_gen = a.params_generation;
-                                Some(DecodeParams::Hevc {
-                                    vps: vps.clone(),
-                                    sps: sps.clone(),
-                                    pps: pps.clone(),
-                                })
-                            }
+                            (Some(vps), Some(sps), Some(pps)) => Some(DecodeParams::Hevc {
+                                vps: vps.clone(),
+                                sps: sps.clone(),
+                                pps: pps.clone(),
+                            }),
                             _ => None,
                         }
                     } else {
                         None
                     };
+                    let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
                     decode_queue.push_frame(
@@ -1128,6 +1192,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                             params,
                         },
                         is_key,
+                        has_params,
                         &kf_tx,
                     );
                     next_au = a.drain_extra();
@@ -1141,18 +1206,16 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 }
                 let mut next_au = first;
                 while let Some(au) = next_au {
-                    let want_params = a.params_generation != last_sent_params_gen
+                    let want_params = a.params_generation != decode_queue.cached_params_gen.load(Ordering::Acquire)
                         || !decode_queue.decoder_ready.load(Ordering::Acquire);
                     let params = if want_params {
-                        a.sequence_header.as_ref().map(|seq_hdr| {
-                            last_sent_params_gen = a.params_generation;
-                            DecodeParams::Av1 {
-                                seq_hdr: seq_hdr.clone(),
-                            }
+                        a.sequence_header.as_ref().map(|seq_hdr| DecodeParams::Av1 {
+                            seq_hdr: seq_hdr.clone(),
                         })
                     } else {
                         None
                     };
+                    let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
                     decode_queue.push_frame(
@@ -1164,6 +1227,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                             params,
                         },
                         is_key,
+                        has_params,
                         &kf_tx,
                     );
                     next_au = a.drain_extra();
@@ -1873,6 +1937,10 @@ fn handle_cursor_message(inner: &Arc<SessionInner>, msg: &Value) {
     }
     if changed_shape {
         inner.cursor_generation.fetch_add(1, Ordering::Release);
+        let cb = inner.cursor_notify.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 }
 
@@ -1882,6 +1950,7 @@ pub struct StreamHandle {
     pub cursor: Arc<StdMutex<CursorShared>>,
     pub cursor_visible: Arc<AtomicBool>,
     pub cursor_generation: Arc<AtomicU64>,
+    pub cursor_notify: CursorNotifySlot,
     pub input: InputSender,
     pub controller_ids: Arc<StdMutex<HashMap<String, u64>>>,
     inner: Arc<SessionInner>,
@@ -2289,6 +2358,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
 
     let cursor_visible = Arc::new(AtomicBool::new(true));
     let cursor_generation = Arc::new(AtomicU64::new(1));
+    let cursor_notify: CursorNotifySlot = Arc::new(StdMutex::new(None));
 
     let inner = Arc::new(SessionInner {
         rest: GatewayRest::new(&gateway_host),
@@ -2298,6 +2368,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
         cursor: Arc::new(StdMutex::new(CursorShared::default())),
         cursor_visible: cursor_visible.clone(),
         cursor_generation: cursor_generation.clone(),
+        cursor_notify: cursor_notify.clone(),
         controller_ids: Arc::new(StdMutex::new(HashMap::new())),
         slot: FrameSlot::new(),
         audio_out: StdMutex::new(None),
@@ -2397,6 +2468,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
         cursor: inner.cursor.clone(),
         cursor_visible,
         cursor_generation,
+        cursor_notify,
         input: inner.input.clone(),
         controller_ids: inner.controller_ids.clone(),
         inner,
@@ -2635,5 +2707,82 @@ mod tests {
         assert_eq!(parse_activity_timeout_secs(&json!({})), 120);
         assert_eq!(parse_activity_timeout_secs(&json!({"time": 90})), 90);
         assert_eq!(parse_activity_timeout_secs(&json!({"time": 2000})), 900);
+    }
+
+    #[test]
+    fn decode_queue_recovers_p_frames_after_overflow_keyframe() {
+        let q = DecodeQueue::new();
+        let (kf_tx, mut kf_rx) = mpsc::channel::<&'static str>(32);
+
+        q.mark_decoder_ready();
+        for i in 0..MAX_DECODE_QUEUE {
+            q.push_frame(
+                DecodeWork::Frame {
+                    data: vec![i as u8],
+                    pts: i as i64,
+                    is_keyframe: false,
+                    params_gen: 1,
+                    params: None,
+                },
+                false,
+                false,
+                &kf_tx,
+            );
+        }
+        q.push_frame(
+            DecodeWork::Frame {
+                data: vec![99],
+                pts: 99,
+                is_keyframe: false,
+                params_gen: 1,
+                params: None,
+            },
+            false,
+            false,
+            &kf_tx,
+        );
+        assert_eq!(kf_rx.try_recv().ok(), Some("decode queue overflow"));
+
+        q.push_frame(
+            DecodeWork::Frame {
+                data: vec![100],
+                pts: 100,
+                is_keyframe: false,
+                params_gen: 1,
+                params: None,
+            },
+            false,
+            false,
+            &kf_tx,
+        );
+        assert_eq!(kf_rx.try_recv().ok(), Some("waiting for keyframe"));
+
+        q.push_frame(
+            DecodeWork::Frame {
+                data: vec![101],
+                pts: 101,
+                is_keyframe: true,
+                params_gen: 1,
+                params: None,
+            },
+            true,
+            false,
+            &kf_tx,
+        );
+        q.push_frame(
+            DecodeWork::Frame {
+                data: vec![102],
+                pts: 102,
+                is_keyframe: false,
+                params_gen: 1,
+                params: None,
+            },
+            false,
+            false,
+            &kf_tx,
+        );
+        assert!(kf_rx.try_recv().is_err(), "P-frame after recovery IDR must not stay locked out");
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 101, is_keyframe: true, .. }));
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 102, is_keyframe: false, .. }));
     }
 }

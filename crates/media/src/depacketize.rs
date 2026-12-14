@@ -32,7 +32,7 @@ impl AccessUnit {
     }
 }
 
-const REORDER_WINDOW: usize = 64;
+const REORDER_WINDOW: usize = 256;
 
 #[derive(Debug, Clone)]
 struct BufferedPacket {
@@ -1402,5 +1402,21 @@ mod tests {
         let out = a.push(&hdr(true, 1000, 11), &nal);
         assert!(out.is_some());
         assert_eq!(a.loss_drops, 0);
+    }
+
+    #[test]
+    fn large_reordered_idr_recovers_within_256_window() {
+        let mut a = H264Assembler::new();
+        let _ = a.push(&hdr(false, 1000, 1), &[0x67, 0x42, 0x00]);
+        let _ = a.push(&hdr(false, 1000, 2), &[0x68, 0xCE]);
+        let _ = a.push(&hdr(false, 1000, 3), &[0x7C, 0x85, 0x01, 0x02]);
+        for seq in 5..120u16 {
+            assert!(a.push(&hdr(false, 1000, seq), &[0x7C, 0x05, 0xAA, 0xBB]).is_none());
+        }
+        assert!(a.push(&hdr(true, 1000, 120), &[0x7C, 0x45, 0xCC]).is_none());
+        assert_eq!(a.loss_drops, 0);
+        let au = a.push(&hdr(false, 1000, 4), &[0x7C, 0x05, 0x03, 0x04]).expect("recovered large IDR");
+        assert_eq!(a.loss_drops, 0);
+        assert!(au.is_keyframe);
     }
 }

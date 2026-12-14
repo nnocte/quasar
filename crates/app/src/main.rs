@@ -9,7 +9,7 @@ mod updater;
 mod widgets;
 
 use quasar_media::audio::AudioDeviceInfo;
-use quasar_media::metal_renderer::{ColorAdjust, MetalRenderer};
+use quasar_media::metal_renderer::{ColorAdjust, MetalRenderer, VsyncPresenter};
 use quasar_media::vt_decoder::{release_frame, FrameSlot};
 use quasar_protocol::input::{cursor_missed, keyboard_connected, mouse_connected};
 use quasar_protocol::stream_options::{
@@ -27,7 +27,9 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+#[cfg(not(target_os = "macos"))]
+use winit::window::Fullscreen;
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 const OVERLAY_QUALITY_PRESETS: [(QualityPreset, &str, u32); 4] = [
     (QualityPreset::Auto, "Auto", 45),
@@ -826,9 +828,120 @@ fn apply_full_visible_window_frame(window: &Window) {
     window.set_maximized(true);
 }
 
+#[cfg(target_os = "macos")]
+fn screen_max_refresh_hz(window: &Window) -> f32 {
+    use objc2_app_kit::{NSScreen, NSView};
+    use objc2_foundation::MainThreadMarker;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Some(mtm) = MainThreadMarker::new() else { return 60.0 };
+    let screen = window
+        .window_handle()
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+                content_view.window().and_then(|w| w.screen())
+            }
+            _ => None,
+        })
+        .or_else(|| NSScreen::mainScreen(mtm));
+    screen
+        .map(|s| (s.maximumFramesPerSecond() as f32).clamp(60.0, 360.0))
+        .unwrap_or(60.0)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_game_presentation_options(active: bool, native_fullscreen: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
+    use objc2_foundation::{MainThreadMarker, NSOperatingSystemVersion, NSProcessInfo};
+
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if !active {
+        app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+        return;
+    }
+    // WHY: HideDock + HideMenuBar completely disables top title/menu rollover and fast-swipe Dock reveal.
+    let mut opts = NSApplicationPresentationOptions::HideDock
+        | NSApplicationPresentationOptions::HideMenuBar
+        | NSApplicationPresentationOptions::DisableCursorLocationAssistance;
+    if native_fullscreen && app.presentationOptions().contains(NSApplicationPresentationOptions::FullScreen) {
+        opts |= NSApplicationPresentationOptions::FullScreen;
+    }
+    let os27 = NSOperatingSystemVersion {
+        majorVersion: 27,
+        minorVersion: 0,
+        patchVersion: 0,
+    };
+    if NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(os27) {
+        // WHY: NSApplicationPresentationDisableScreenCornerInteractions (1 << 15) blocks Hot Corners on macOS 27+.
+        opts = NSApplicationPresentationOptions::from_bits_retain(opts.bits() | (1 << 15));
+    }
+    app.setPresentationOptions(opts);
+}
+
+#[cfg(target_os = "macos")]
+fn enter_stream_fullscreen(window: &Window) -> bool {
+    use winit::platform::macos::WindowExtMacOS;
+
+    window.set_borderless_game(true);
+    if window.fullscreen().is_some() {
+        apply_game_presentation_options(true, true);
+        return true;
+    }
+    let entered = window.set_simple_fullscreen(true);
+    if entered {
+        window.set_has_shadow(false);
+        apply_game_presentation_options(true, false);
+        window.focus_window();
+    }
+    entered
+}
+
+#[cfg(target_os = "macos")]
+fn exit_stream_fullscreen(window: &Window) {
+    use winit::platform::macos::WindowExtMacOS;
+
+    let was_simple = window.simple_fullscreen();
+    if was_simple {
+        window.set_simple_fullscreen(false);
+    }
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    }
+    window.set_has_shadow(true);
+    window.set_borderless_game(false);
+    apply_game_presentation_options(false, false);
+    if was_simple {
+        apply_full_visible_window_frame(window);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn screen_max_refresh_hz(_window: &Window) -> f32 {
+    60.0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_game_presentation_options(_active: bool, _native_fullscreen: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+fn enter_stream_fullscreen(window: &Window) -> bool {
+    let monitor = window.current_monitor();
+    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exit_stream_fullscreen(window: &Window) {
+    window.set_fullscreen(None);
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
     FrameReady,
+    CursorChanged,
     UiDirty,
 }
 
@@ -3128,10 +3241,53 @@ struct SurfaceState {
     size: (u32, u32),
 }
 
+enum StreamPresenter {
+    Immediate(Box<MetalRenderer>),
+    Vsync(VsyncPresenter),
+}
+
+impl StreamPresenter {
+    fn set_hud_scale(&mut self, scale: f32) {
+        match self {
+            StreamPresenter::Immediate(r) => r.set_hud_scale(scale),
+            StreamPresenter::Vsync(v) => v.set_hud_scale(scale),
+        }
+    }
+
+    fn set_hud_text(&mut self, text: Option<&str>) {
+        match self {
+            StreamPresenter::Immediate(r) => r.set_hud_text(text),
+            StreamPresenter::Vsync(v) => v.set_hud_text(text),
+        }
+    }
+
+    fn set_preferred_hz(&self, hz: f32) {
+        if let StreamPresenter::Vsync(v) = self {
+            v.set_preferred_hz(hz);
+        }
+    }
+
+    fn stream_dims(&self) -> Option<(u32, u32)> {
+        match self {
+            StreamPresenter::Immediate(_) => None,
+            StreamPresenter::Vsync(v) => v.stream_dims(),
+        }
+    }
+
+    fn present_ms(&self) -> Option<f64> {
+        match self {
+            StreamPresenter::Immediate(_) => None,
+            StreamPresenter::Vsync(v) => v.present_ms(),
+        }
+    }
+}
+
 struct StreamingUi {
     parts: state::StreamParts,
-    renderer: MetalRenderer,
+    // WHY: presenter drops before platform_view so the VSync display-link thread joins before detaching CAMetalLayer.
+    presenter: StreamPresenter,
     platform_view: PlatformStreamView,
+    fullscreen_active: bool,
     session_started_at: Instant,
     session_id: String,
     server_name: String,
@@ -3333,9 +3489,19 @@ impl App {
         let keybind_defs = settings.keybinds.clone();
         let keybinds = keybind_defs.compile();
 
+        let fullscreen_active = if settings.fullscreen {
+            enter_stream_fullscreen(&window)
+        } else {
+            false
+        };
+        window.set_ime_allowed(false);
+
         let mut renderer = match MetalRenderer::new_with_vsync(settings.vsync) {
             Ok(r) => r,
             Err(e) => {
+                if fullscreen_active {
+                    exit_stream_fullscreen(&window);
+                }
                 eprintln!("[present] renderer failed: {e}");
                 return;
             }
@@ -3374,20 +3540,33 @@ impl App {
             &server_name,
         );
         let phys = window.inner_size();
-
-        if settings.fullscreen {
-            let monitor = window.current_monitor();
-            window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
-        }
+        let refresh_hz = screen_max_refresh_hz(&window);
 
         parts.input.send_event(cursor_missed());
         parts.input.send_event(mouse_connected(false, false, false));
         parts.input.send_event(keyboard_connected());
         if let Some(proxy) = self.proxy.clone() {
-            parts.slot.set_notify(Arc::new(move || {
-                let _ = proxy.send_event(UserEvent::FrameReady);
+            let proxy_cursor = proxy.clone();
+            *parts.cursor_notify.lock().unwrap() = Some(Arc::new(move || {
+                let _ = proxy_cursor.send_event(UserEvent::CursorChanged);
             }));
+            if !settings.vsync {
+                parts.slot.set_notify(Arc::new(move || {
+                    let _ = proxy.send_event(UserEvent::FrameReady);
+                }));
+            }
         }
+        let presenter = if settings.vsync {
+            StreamPresenter::Vsync(VsyncPresenter::start(
+                renderer,
+                parts.slot.clone(),
+                adjust,
+                scale as f32,
+                refresh_hz,
+            ))
+        } else {
+            StreamPresenter::Immediate(Box::new(renderer))
+        };
         let gamepad = input::spawn_gamepad_thread(
             parts.input.clone(),
             parts.controller_ids.clone(),
@@ -3400,8 +3579,9 @@ impl App {
         let now = Instant::now();
         self.streaming = Some(StreamingUi {
             parts,
-            renderer,
+            presenter,
             platform_view,
+            fullscreen_active,
             session_started_at: now,
             session_id,
             server_name,
@@ -3453,18 +3633,21 @@ impl App {
 
     fn stop_streaming(&mut self, mode: StopMode) {
         let Some(mut streaming) = self.streaming.take() else { return };
+        *streaming.parts.cursor_notify.lock().unwrap() = None;
         if let Some(window) = &self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
             window.set_cursor(<winit::window::Cursor as Default>::default());
             streaming.kb_mouse.release_all(&streaming.parts.input);
-            window.set_fullscreen(None);
-            window.request_redraw();
         }
         if let Some(g) = streaming.gamepad.take() {
             g.stop();
         }
         drop(streaming);
+        if let Some(window) = &self.window {
+            exit_stream_fullscreen(window);
+            window.request_redraw();
+        }
         self.bg_pause.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(match mode {
             StopMode::Detach => Command::DetachStream,
@@ -3619,7 +3802,7 @@ impl App {
                     st.show_hud = !st.show_hud;
                     st.platform_view.set_hud_visible(st.show_hud);
                     if !st.show_hud || !st.hud_metrics.any_enabled() {
-                        st.renderer.set_hud_text(None);
+                        st.presenter.set_hud_text(None);
                     }
                     st.last_hud_metrics = Instant::now() - Duration::from_secs(2);
                     new_show = Some(st.show_hud);
@@ -3647,7 +3830,7 @@ impl App {
                     let enabled = kind.toggle(&mut st.hud_metrics);
                     st.platform_view.set_hud_metric_state(kind, enabled);
                     if !st.show_hud || !st.hud_metrics.any_enabled() {
-                        st.renderer.set_hud_text(None);
+                        st.presenter.set_hud_text(None);
                     }
                     st.last_hud_metrics = Instant::now() - Duration::from_secs(2);
                     updated_metrics = Some(st.hud_metrics.clone());
@@ -3865,48 +4048,46 @@ impl App {
     }
 
     fn present_pending_frame(&mut self) {
-        let frame_opt = self.streaming.as_ref().and_then(|st| st.parts.slot.take_latest());
-        let Some(mut frame) = frame_opt else { return };
-        if let Some(st) = self.streaming.as_mut() {
-            let adjust = st.adjust;
-            let slot = &st.parts.slot;
-            match st
-                .renderer
-                .present_to_layer_with_refresh(&mut frame, adjust, || slot.take_latest())
-            {
-                Ok((true, refreshed)) => {
-                    if refreshed {
-                        slot.dropped_stale.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if frame.width > 0 && frame.height > 0 {
-                        st.stream_dims = (frame.width, frame.height);
-                    }
-                    if !st.present_logged {
-                        st.present_logged = true;
-                        log::info!(
-                            "[present] first frame presented {}x{} pf={:#x}",
-                            frame.width,
-                            frame.height,
-                            frame.pixel_format
-                        );
-                    }
-                    let ms = frame.decoded_at.elapsed().as_secs_f64() * 1000.0;
-                    st.present_ms = Some(match st.present_ms {
-                        Some(prev) => prev * 0.8 + ms * 0.2,
-                        None => ms,
-                    });
+        let Some(st) = self.streaming.as_mut() else { return };
+        let StreamPresenter::Immediate(renderer) = &mut st.presenter else {
+            return;
+        };
+        let Some(mut frame) = st.parts.slot.take_latest() else { return };
+        let adjust = st.adjust;
+        let slot = &st.parts.slot;
+        match renderer.present_to_layer_with_refresh(&mut frame, adjust, || slot.take_latest()) {
+            Ok((true, refreshed)) => {
+                if refreshed {
+                    slot.dropped_stale.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok((false, _)) => {
-                    if !st.present_error_logged {
-                        st.present_error_logged = true;
-                        log::info!("[present] no drawable available");
-                    }
+                if frame.width > 0 && frame.height > 0 {
+                    st.stream_dims = (frame.width, frame.height);
                 }
-                Err(e) => {
-                    if !st.present_error_logged {
-                        st.present_error_logged = true;
-                        log::info!("[present] error: {e}");
-                    }
+                if !st.present_logged {
+                    st.present_logged = true;
+                    log::info!(
+                        "[present] first frame presented {}x{} pf={:#x}",
+                        frame.width,
+                        frame.height,
+                        frame.pixel_format
+                    );
+                }
+                let ms = frame.decoded_at.elapsed().as_secs_f64() * 1000.0;
+                st.present_ms = Some(match st.present_ms {
+                    Some(prev) => prev * 0.8 + ms * 0.2,
+                    None => ms,
+                });
+            }
+            Ok((false, _)) => {
+                if !st.present_error_logged {
+                    st.present_error_logged = true;
+                    log::info!("[present] no drawable available");
+                }
+            }
+            Err(e) => {
+                if !st.present_error_logged {
+                    st.present_error_logged = true;
+                    log::info!("[present] error: {e}");
                 }
             }
         }
@@ -3937,6 +4118,7 @@ impl App {
                 if let Some(st) = self.streaming.as_mut() {
                     st.cursor_locked = locked_ok;
                     st.last_physical = (center.x, center.y);
+                    st.kb_mouse.rel_remainder = (0.0, 0.0);
                 }
             } else {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -4120,7 +4302,9 @@ impl App {
 
         let Some(streaming) = self.streaming.as_mut() else { return };
         let stats = streaming.parts.stats.snapshot();
-        if stats.width > 0 && stats.height > 0 {
+        if let Some((w, h)) = streaming.presenter.stream_dims() {
+            streaming.stream_dims = (w, h);
+        } else if stats.width > 0 && stats.height > 0 {
             streaming.stream_dims = (stats.width, stats.height);
         }
         if streaming.session_overlay_open {
@@ -4145,12 +4329,13 @@ impl App {
             }
         }
         if !streaming.show_hud || !streaming.hud_metrics.any_enabled() {
-            streaming.renderer.set_hud_text(None);
+            streaming.presenter.set_hud_text(None);
             return;
         }
         let dropped = streaming.parts.slot.dropped_stale.load(Ordering::Relaxed);
-        let text = format_hud_text(&stats, &streaming.hud_metrics, streaming.present_ms, dropped);
-        streaming.renderer.set_hud_text(Some(&text));
+        let present_ms = streaming.presenter.present_ms().or(streaming.present_ms);
+        let text = format_hud_text(&stats, &streaming.hud_metrics, present_ms, dropped);
+        streaming.presenter.set_hud_text(Some(&text));
     }
 }
 
@@ -4361,6 +4546,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.present_pending_frame();
                 }
             }
+            UserEvent::CursorChanged => {
+                if self.is_streaming() {
+                    self.sync_cursor_grab_and_shape(event_loop, false);
+                }
+            }
             UserEvent::UiDirty => {
                 self.ui_wake_pending.store(false, Ordering::Release);
                 if self.shared.lock().map(|g| g.quit_for_update).unwrap_or(false) {
@@ -4403,6 +4593,7 @@ impl ApplicationHandler<UserEvent> for App {
                 cursor: Arc::new(Mutex::new(quasar_stream::session::CursorShared::default())),
                 cursor_visible: Arc::new(AtomicBool::new(true)),
                 cursor_generation: Arc::new(AtomicU64::new(1)),
+                cursor_notify: Arc::new(Mutex::new(None)),
                 input: quasar_stream::session::InputSender::new(),
                 controller_ids: Arc::new(Mutex::new(std::collections::HashMap::new())),
             };
@@ -4489,14 +4680,16 @@ impl App {
             WindowEvent::Resized(size) => {
                 if let Some(st) = self.streaming.as_mut() {
                     let scale = window.scale_factor();
-                    st.renderer.set_hud_scale(scale as f32);
+                    st.presenter.set_hud_scale(scale as f32);
+                    st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
                     st.platform_view.resize(size.width, size.height, scale);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(st) = self.streaming.as_mut() {
                     let size = window.inner_size();
-                    st.renderer.set_hud_scale(scale_factor as f32);
+                    st.presenter.set_hud_scale(scale_factor as f32);
+                    st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
                     st.platform_view.resize(size.width, size.height, scale_factor);
                 }
             }
@@ -4766,7 +4959,7 @@ impl App {
                         sender.send_event(mouse_connected(false, false, false));
                     }
                     if cursor_visible {
-                        let (sw, sh) = st.stream_dims;
+                        let (sw, sh) = st.presenter.stream_dims().unwrap_or(st.stream_dims);
                         let (rx, ry, rw, rh) = input::content_rect(win_w, win_h, sw, sh);
                         let norm = (
                             ((logical.x - rx) / rw.max(1.0)).clamp(0.0, 1.0),
@@ -4817,6 +5010,9 @@ impl App {
                     st.window_focused = focused;
                     let sender = st.parts.input.clone();
                     if focused {
+                        if st.fullscreen_active {
+                            apply_game_presentation_options(true, window.fullscreen().is_some());
+                        }
                         st.parts.slot.force_reset.store(true, Ordering::Relaxed);
                     } else {
                         st.kb_mouse.release_all(&sender);

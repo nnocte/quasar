@@ -1392,6 +1392,7 @@ pub struct StreamParts {
     pub cursor: Arc<std::sync::Mutex<quasar_stream::session::CursorShared>>,
     pub cursor_visible: Arc<AtomicBool>,
     pub cursor_generation: Arc<AtomicU64>,
+    pub cursor_notify: quasar_stream::session::CursorNotifySlot,
     pub input: quasar_stream::session::InputSender,
     pub controller_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
 }
@@ -2830,6 +2831,7 @@ fn publish_stream_parts(shared: &Arc<Mutex<Shared>>, handle: &mut Option<StreamH
         cursor: h.cursor.clone(),
         cursor_visible: h.cursor_visible.clone(),
         cursor_generation: h.cursor_generation.clone(),
+        cursor_notify: h.cursor_notify.clone(),
         input: h.input.clone(),
         controller_ids: h.controller_ids.clone(),
     });

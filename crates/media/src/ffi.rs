@@ -10,6 +10,8 @@ pub type CFDictionaryRef = *const c_void;
 pub type CVPixelBufferRef = *mut c_void;
 pub type CVMetalTextureRef = *mut c_void;
 pub type CVMetalTextureCacheRef = *mut c_void;
+pub type CVDisplayLinkRef = *mut c_void;
+pub type CFRunLoopRef = *mut c_void;
 pub type CMFormatDescriptionRef = *mut c_void;
 pub type CMBlockBufferRef = *mut c_void;
 pub type CMSampleBufferRef = *mut c_void;
@@ -209,6 +211,31 @@ mod macos {
         ) -> i32;
         pub fn CVMetalTextureGetTexture(texture: CVMetalTextureRef) -> *mut c_void;
         pub fn CVMetalTextureCacheFlush(texture_cache: CVMetalTextureCacheRef, plane_index: usize);
+
+        pub fn CACurrentMediaTime() -> f64;
+        pub static kCFRunLoopDefaultMode: CFStringRef;
+        pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
+        pub fn CFRunLoopStop(rl: CFRunLoopRef);
+        pub fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+
+        pub fn CVDisplayLinkCreateWithActiveCGDisplays(display_link_out: *mut CVDisplayLinkRef) -> i32;
+        pub fn CVDisplayLinkSetOutputCallback(
+            display_link: CVDisplayLinkRef,
+            callback: unsafe extern "C" fn(
+                display_link: CVDisplayLinkRef,
+                in_now: *const c_void,
+                in_output_time: *const c_void,
+                flags_in: u64,
+                flags_out: *mut u64,
+                user_info: *mut c_void,
+            ) -> i32,
+            user_info: *mut c_void,
+        ) -> i32;
+        pub fn CVDisplayLinkStart(display_link: CVDisplayLinkRef) -> i32;
+        pub fn CVDisplayLinkStop(display_link: CVDisplayLinkRef) -> i32;
+        pub fn CVDisplayLinkRelease(display_link: CVDisplayLinkRef);
+        pub fn CVDisplayLinkGetActualOutputVideoRefreshPeriod(display_link: CVDisplayLinkRef) -> f64;
     }
 
     pub fn cf_string(s: &str) -> CFStringRef {

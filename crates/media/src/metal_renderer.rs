@@ -444,7 +444,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(if vsync { 2 } else { 3 });
+            layer.set_maximum_drawable_count(3);
 
             Ok(Self {
                 device,
@@ -904,6 +904,477 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             release(self.cache.cast());
         }
     }
+
+    unsafe impl Send for MetalRenderer {}
+
+    // === Dedicated-Thread Display-Synced VSync Presenter ===
+
+    use crate::vt_decoder::FrameSlot;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, NSObject, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+    use objc2_quartz_core::{
+        CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+    };
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct VsyncShared {
+        hud_scale_bits: AtomicU32,
+        hud_gen: AtomicU64,
+        hud_text: Mutex<Option<String>>,
+        preferred_hz_bits: AtomicU32,
+        hz_gen: AtomicU64,
+        stream_dims: AtomicU64,
+        present_ms_bits: AtomicU64,
+        present_logged: AtomicBool,
+    }
+
+    impl VsyncShared {
+        fn new(initial_scale: f32, preferred_hz: f32) -> Self {
+            Self {
+                hud_scale_bits: AtomicU32::new(initial_scale.clamp(1.0, 4.0).to_bits()),
+                hud_gen: AtomicU64::new(0),
+                hud_text: Mutex::new(None),
+                preferred_hz_bits: AtomicU32::new(preferred_hz.clamp(60.0, 360.0).to_bits()),
+                hz_gen: AtomicU64::new(0),
+                stream_dims: AtomicU64::new(0),
+                present_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
+                present_logged: AtomicBool::new(false),
+            }
+        }
+    }
+
+    struct VsyncRenderState {
+        renderer: MetalRenderer,
+        slot: Arc<FrameSlot>,
+        shared: Arc<VsyncShared>,
+        stop: Arc<AtomicBool>,
+        adjust: ColorAdjust,
+        applied_hud_gen: u64,
+        applied_hz_gen: u64,
+        prev_target_ts: f64,
+        refresh_interval_s: f64,
+        ema_pushed: f64,
+        high_rate_mode: bool,
+        consecutive_depth2: u32,
+        present_ms_ema: Option<f64>,
+        present_error_logged: bool,
+    }
+
+    impl VsyncRenderState {
+        fn sync_controls(&mut self) {
+            let scale = f32::from_bits(self.shared.hud_scale_bits.load(Ordering::Acquire));
+            self.renderer.set_hud_scale(scale);
+            let hud_gen = self.shared.hud_gen.load(Ordering::Acquire);
+            if hud_gen != self.applied_hud_gen {
+                self.applied_hud_gen = hud_gen;
+                let text = self.shared.hud_text.lock().unwrap().clone();
+                self.renderer.set_hud_text(text.as_deref());
+            }
+        }
+
+        fn next_frame_for_vblank(&mut self, now_ca: f64, target_ts: f64) -> Option<DecodedFrame> {
+            if self.prev_target_ts > 0.0 {
+                let dt = target_ts - self.prev_target_ts;
+                if (0.002..=0.034).contains(&dt) {
+                    self.refresh_interval_s = self.refresh_interval_s * 0.8 + dt * 0.2;
+                }
+            }
+            self.prev_target_ts = target_ts;
+
+            let margin = (self.refresh_interval_s * 0.25)
+                .clamp(0.0014, 0.0036)
+                .min(self.refresh_interval_s * 0.40);
+            let wait_s = (target_ts - margin - now_ca).max(0.0);
+            let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
+            let trim_min_age = if self.consecutive_depth2 >= 20 {
+                Some(Duration::from_millis(4))
+            } else {
+                None
+            };
+
+            let (frame, pushed, remaining) = self
+                .slot
+                .take_for_vsync(deadline, self.high_rate_mode, trim_min_age, &self.stop);
+
+            if frame.is_some() || pushed > 0 {
+                self.ema_pushed = self.ema_pushed * 0.90 + (pushed as f64) * 0.10;
+                if !self.high_rate_mode && self.ema_pushed > 1.25 {
+                    self.high_rate_mode = true;
+                } else if self.high_rate_mode && self.ema_pushed < 1.10 {
+                    self.high_rate_mode = false;
+                }
+            }
+            if remaining > 0 {
+                self.consecutive_depth2 = self.consecutive_depth2.saturating_add(1);
+            } else {
+                self.consecutive_depth2 = 0;
+            }
+            frame
+        }
+
+        fn record_presented(&mut self, frame: &DecodedFrame) {
+            if frame.width > 0 && frame.height > 0 {
+                let packed = ((frame.width as u64) << 32) | (frame.height as u64);
+                self.shared.stream_dims.store(packed, Ordering::Release);
+            }
+            if !self.shared.present_logged.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "[present] first vsync frame presented {}x{} pf={:#x}",
+                    frame.width, frame.height, frame.pixel_format
+                );
+            }
+            let ms = frame.decoded_at.elapsed().as_secs_f64() * 1000.0;
+            let ema = match self.present_ms_ema {
+                Some(prev) => prev * 0.8 + ms * 0.2,
+                None => ms,
+            };
+            self.present_ms_ema = Some(ema);
+            self.shared.present_ms_bits.store(ema.to_bits(), Ordering::Release);
+        }
+
+        fn present_on_metal_link(&mut self, link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
+            if hz_gen != self.applied_hz_gen {
+                self.applied_hz_gen = hz_gen;
+                let pref = f32::from_bits(self.shared.preferred_hz_bits.load(Ordering::Acquire)).clamp(60.0, 360.0);
+                link.setPreferredFrameRateRange(CAFrameRateRange {
+                    minimum: 60.0f32.min(pref),
+                    maximum: pref,
+                    preferred: pref,
+                });
+            }
+
+            let now_ca = unsafe { CACurrentMediaTime() };
+            let target_ts = update.targetTimestamp();
+            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
+                return;
+            };
+            if self.stop.load(Ordering::Acquire) {
+                release_frame(&frame);
+                return;
+            }
+            self.sync_controls();
+            let drawable_obj = update.drawable();
+            let drawable_ptr = Retained::as_ptr(&drawable_obj) as *mut _;
+            let drawable_ref = unsafe { MetalDrawableRef::from_ptr(drawable_ptr) };
+            match self.renderer.present_frame(&frame, drawable_ref, self.adjust) {
+                Ok(()) => self.record_presented(&frame),
+                Err(e) => {
+                    if !self.present_error_logged {
+                        self.present_error_logged = true;
+                        eprintln!("[present] vsync error: {e}");
+                    }
+                }
+            }
+            release_frame(&frame);
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = Cell<*mut VsyncRenderState>]
+        struct MetalDisplayLinkDelegate;
+
+        unsafe impl CAMetalDisplayLinkDelegate for MetalDisplayLinkDelegate {
+            #[unsafe(method(metalDisplayLink:needsUpdate:))]
+            fn metal_display_link_needs_update(
+                &self,
+                link: &CAMetalDisplayLink,
+                update: &CAMetalDisplayLinkUpdate,
+            ) {
+                let state_ptr = self.ivars().get();
+                if state_ptr.is_null() {
+                    return;
+                }
+                with_autorelease_pool(|| {
+                    let state = unsafe { &mut *state_ptr };
+                    state.present_on_metal_link(link, update);
+                });
+            }
+        }
+    );
+
+    impl MetalDisplayLinkDelegate {
+        fn new(state_ptr: *mut VsyncRenderState) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Cell::new(state_ptr));
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn run_metal_display_link_loop(
+        mut state: VsyncRenderState,
+        run_loop_slot: Arc<Mutex<Option<usize>>>,
+        preferred_hz: f32,
+    ) {
+        with_autorelease_pool(|| {
+            let layer_ref: &CAMetalLayer =
+                unsafe { &*(state.renderer.layer_ptr().cast::<CAMetalLayer>()) };
+            let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer_ref);
+            let pref = preferred_hz.clamp(60.0, 360.0);
+            link.setPreferredFrameLatency(1.0);
+            link.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum: 60.0f32.min(pref),
+                maximum: pref,
+                preferred: pref,
+            });
+            let state_ptr: *mut VsyncRenderState = &mut state;
+            let delegate = MetalDisplayLinkDelegate::new(state_ptr);
+            let proto: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> = ProtocolObject::from_ref(&*delegate);
+            link.setDelegate(Some(proto));
+
+            let rl = unsafe { CFRunLoopGetCurrent() };
+            retain(rl.cast());
+            {
+                let mut guard = run_loop_slot.lock().unwrap();
+                if state.stop.load(Ordering::Acquire) {
+                    drop(guard);
+                    delegate.ivars().set(ptr::null_mut());
+                    link.invalidate();
+                    release(rl.cast());
+                    return;
+                }
+                *guard = Some(rl as usize);
+            }
+
+            let ns_rl = NSRunLoop::currentRunLoop();
+            unsafe {
+                link.addToRunLoop_forMode(&ns_rl, NSRunLoopCommonModes);
+                while !state.stop.load(Ordering::Acquire) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                }
+            }
+
+            {
+                let mut guard = run_loop_slot.lock().unwrap();
+                *guard = None;
+            }
+            delegate.ivars().set(ptr::null_mut());
+            link.setDelegate(None);
+            link.invalidate();
+            release(rl.cast());
+        });
+    }
+
+    struct CvTick {
+        state: Mutex<(u64, f64)>,
+        cv: Condvar,
+    }
+
+    unsafe extern "C" fn cv_display_link_cb(
+        display_link: CVDisplayLinkRef,
+        _in_now: *const c_void,
+        _in_output_time: *const c_void,
+        _flags_in: u64,
+        _flags_out: *mut u64,
+        user_info: *mut c_void,
+    ) -> i32 {
+        if user_info.is_null() {
+            return 0;
+        }
+        let tick = &*(user_info.cast::<CvTick>());
+        let period = CVDisplayLinkGetActualOutputVideoRefreshPeriod(display_link);
+        let period_s = if period > 0.002 && period < 0.034 {
+            period
+        } else {
+            1.0 / 60.0
+        };
+        let mut g = tick.state.lock().unwrap();
+        g.0 = g.0.wrapping_add(1);
+        g.1 = period_s;
+        drop(g);
+        tick.cv.notify_one();
+        0
+    }
+
+    fn run_cv_display_link_loop(mut state: VsyncRenderState) {
+        let tick = Box::new(CvTick {
+            state: Mutex::new((0, state.refresh_interval_s)),
+            cv: Condvar::new(),
+        });
+        let tick_ptr: *mut c_void = (&*tick as *const CvTick as *mut CvTick).cast();
+        let mut dl: CVDisplayLinkRef = ptr::null_mut();
+        let created = unsafe { CVDisplayLinkCreateWithActiveCGDisplays(&mut dl) };
+        if created != 0 || dl.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = CVDisplayLinkSetOutputCallback(dl, cv_display_link_cb, tick_ptr);
+            let _ = CVDisplayLinkStart(dl);
+        }
+
+        let mut last_seq = 0u64;
+        while !state.stop.load(Ordering::Acquire) {
+            let period_s = {
+                let mut g = tick.state.lock().unwrap();
+                while g.0 == last_seq && !state.stop.load(Ordering::Acquire) {
+                    let (next_g, _) = tick.cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+                    g = next_g;
+                }
+                last_seq = g.0;
+                g.1
+            };
+            if state.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let now_ca = unsafe { CACurrentMediaTime() };
+            let target_ts = now_ca + period_s;
+            let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts) else {
+                continue;
+            };
+            if state.stop.load(Ordering::Acquire) {
+                release_frame(&frame);
+                break;
+            }
+            state.sync_controls();
+            with_autorelease_pool(|| {
+                if let Some(drawable) = state.renderer.layer.next_drawable() {
+                    let drawable_ptr = drawable as *const MetalDrawableRef;
+                    match state
+                        .renderer
+                        .present_frame(&frame, unsafe { &*drawable_ptr }, state.adjust)
+                    {
+                        Ok(()) => state.record_presented(&frame),
+                        Err(e) => {
+                            if !state.present_error_logged {
+                                state.present_error_logged = true;
+                                eprintln!("[present] vsync cv error: {e}");
+                            }
+                        }
+                    }
+                }
+            });
+            release_frame(&frame);
+        }
+
+        unsafe {
+            let _ = CVDisplayLinkStop(dl);
+            CVDisplayLinkRelease(dl);
+        }
+        drop(tick);
+    }
+
+    pub struct VsyncPresenter {
+        slot: Arc<FrameSlot>,
+        shared: Arc<VsyncShared>,
+        stop: Arc<AtomicBool>,
+        run_loop: Arc<Mutex<Option<usize>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl VsyncPresenter {
+        pub fn start(
+            renderer: MetalRenderer,
+            slot: Arc<FrameSlot>,
+            adjust: ColorAdjust,
+            initial_scale: f32,
+            preferred_hz: f32,
+        ) -> Self {
+            let hz = preferred_hz.clamp(60.0, 360.0);
+            slot.set_vsync_mode(true);
+            let shared = Arc::new(VsyncShared::new(initial_scale, hz));
+            let stop = Arc::new(AtomicBool::new(false));
+            let run_loop = Arc::new(Mutex::new(None));
+
+            let state = VsyncRenderState {
+                renderer,
+                slot: slot.clone(),
+                shared: shared.clone(),
+                stop: stop.clone(),
+                adjust,
+                applied_hud_gen: 0,
+                applied_hz_gen: 0,
+                prev_target_ts: 0.0,
+                refresh_interval_s: 1.0 / hz as f64,
+                ema_pushed: 1.0,
+                high_rate_mode: false,
+                consecutive_depth2: 0,
+                present_ms_ema: None,
+                present_error_logged: false,
+            };
+            let rl_slot = run_loop.clone();
+            let handle = std::thread::Builder::new()
+                .name("vsync-present".into())
+                .spawn(move || {
+                    crate::promote_current_thread_interactive();
+                    if AnyClass::get(c"CAMetalDisplayLink").is_some() {
+                        run_metal_display_link_loop(state, rl_slot, hz);
+                    } else {
+                        run_cv_display_link_loop(state);
+                    }
+                })
+                .ok();
+
+            Self {
+                slot,
+                shared,
+                stop,
+                run_loop,
+                handle,
+            }
+        }
+
+        pub fn set_hud_scale(&self, scale: f32) {
+            if scale.is_finite() && scale > 0.25 {
+                self.shared
+                    .hud_scale_bits
+                    .store(scale.clamp(1.0, 4.0).to_bits(), Ordering::Release);
+            }
+        }
+
+        pub fn set_hud_text(&self, text: Option<&str>) {
+            *self.shared.hud_text.lock().unwrap() = text.filter(|s| !s.is_empty()).map(str::to_string);
+            self.shared.hud_gen.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn set_preferred_hz(&self, hz: f32) {
+            if hz.is_finite() && hz >= 30.0 {
+                self.shared
+                    .preferred_hz_bits
+                    .store(hz.clamp(60.0, 360.0).to_bits(), Ordering::Release);
+                self.shared.hz_gen.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        pub fn stream_dims(&self) -> Option<(u32, u32)> {
+            let packed = self.shared.stream_dims.load(Ordering::Acquire);
+            let w = (packed >> 32) as u32;
+            let h = (packed & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        }
+
+        pub fn present_ms(&self) -> Option<f64> {
+            let v = f64::from_bits(self.shared.present_ms_bits.load(Ordering::Acquire));
+            if v.is_finite() { Some(v) } else { None }
+        }
+    }
+
+    impl Drop for VsyncPresenter {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.slot.wake_vsync();
+            {
+                let guard = self.run_loop.lock().unwrap();
+                if let Some(rl_ptr) = *guard {
+                    unsafe {
+                        CFRunLoopStop(rl_ptr as CFRunLoopRef);
+                        CFRunLoopWakeUp(rl_ptr as CFRunLoopRef);
+                    }
+                }
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.slot.set_vsync_mode(false);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -961,9 +1432,37 @@ mod imp {
             Err("Metal requires macOS".to_string())
         }
     }
+
+    pub struct VsyncPresenter;
+
+    impl VsyncPresenter {
+        pub fn start(
+            _renderer: MetalRenderer,
+            _slot: std::sync::Arc<crate::vt_decoder::FrameSlot>,
+            _adjust: ColorAdjust,
+            _initial_scale: f32,
+            _preferred_hz: f32,
+        ) -> Self {
+            Self
+        }
+
+        pub fn set_hud_scale(&self, _scale: f32) {}
+
+        pub fn set_hud_text(&self, _text: Option<&str>) {}
+
+        pub fn set_preferred_hz(&self, _hz: f32) {}
+
+        pub fn stream_dims(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        pub fn present_ms(&self) -> Option<f64> {
+            None
+        }
+    }
 }
 
-pub use imp::MetalRenderer;
+pub use imp::{MetalRenderer, VsyncPresenter};
 
 #[cfg(test)]
 mod tests {
@@ -1009,6 +1508,27 @@ mod tests {
         assert!(
             top_sum > bot_sum,
             "HUD glyphs appear vertically inverted (top_sum={top_sum}, bot_sum={bot_sum})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vsync_presenter_starts_updates_and_stops_cleanly() {
+        let renderer = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame = renderer.make_test_frame(320, 180).expect("test frame");
+        slot.store_frame(frame);
+        let presenter = VsyncPresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0, 60.0);
+        presenter.set_hud_scale(2.0);
+        presenter.set_hud_text(Some("60 fps"));
+        presenter.set_preferred_hz(120.0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "VsyncPresenter drop took too long: {:?}",
+            t0.elapsed()
         );
     }
 }
