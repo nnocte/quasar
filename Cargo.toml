@@ -8,7 +8,7 @@ rtc-turn = { path = "crates/rtc-turn" }
 
 [workspace.package]
 edition = "2021"
-version = "0.2.7"
+version = "0.2.8"
 license = "GPL-3.0-only"
 repository = "https://github.com/nnocte/quasar"
 

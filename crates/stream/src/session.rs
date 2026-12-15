@@ -225,6 +225,8 @@ pub struct StatsSnapshot {
     pub received_fps: u64,
     pub packet_loss_pct: f64,
     pub frames_decoded_total: u64,
+    pub nacks_sent: u64,
+    pub rtx_received: u64,
     pub width: u32,
     pub height: u32,
     pub codec: String,
@@ -773,6 +775,33 @@ async fn run_track_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>) {
 
 const PLI_MIN_GAP: Duration = Duration::from_millis(150);
 
+#[derive(Default)]
+struct LossRecovery {
+    since: Option<Instant>,
+    count: u32,
+    total: Duration,
+    max: Duration,
+}
+
+impl LossRecovery {
+    fn on_loss(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+    }
+
+    fn on_keyframe(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            let took = now.duration_since(since);
+            self.count += 1;
+            self.total += took;
+            self.max = self.max.max(took);
+        }
+    }
+
+    fn avg_ms(&self) -> u128 {
+        self.total.as_millis() / u128::from(self.count.max(1))
+    }
+}
+
 struct KeyframeRequester {
     ssrc: u32,
     last: Option<Instant>,
@@ -932,13 +961,22 @@ impl DecodeQueue {
         self.ready.notify_one();
     }
 
-    fn request_keyframe_and_clear(&self, reset_decoder_ready: bool) {
+    fn clear_to_keyframe(&self, reset_decoder_ready: bool) -> bool {
         let mut guard = self.state.lock().unwrap();
-        guard.items.clear();
-        guard.need_keyframe = true;
+        // WHY: an IDR can land while the worker tears down the old session; dropping it would cost another PLI round trip.
+        let keyframe_at = guard
+            .items
+            .iter()
+            .position(|w| matches!(w, DecodeWork::Frame { is_keyframe: true, .. }));
+        match keyframe_at {
+            Some(at) => drop(guard.items.drain(..at)),
+            None => guard.items.clear(),
+        }
+        guard.need_keyframe = keyframe_at.is_none();
         if reset_decoder_ready {
             self.decoder_ready.store(false, Ordering::Release);
         }
+        keyframe_at.is_some()
     }
 
     fn mark_decoder_ready(&self) {
@@ -987,7 +1025,7 @@ fn run_vt_decode_worker(
     inner: Arc<SessionInner>,
     mime: String,
     kf_tx: mpsc::Sender<&'static str>,
-) {
+) -> u32 {
     quasar_media::promote_current_thread_interactive();
 
     let mut decoder: Option<VtDecoder> = None;
@@ -995,6 +1033,7 @@ fn run_vt_decode_worker(
     let mut cached_params: Option<DecodeParams> = None;
     let mut last_decoded_seen: u64 = 0;
     let mut last_decode_progress = Instant::now();
+    let mut resets: u32 = 0;
 
     loop {
         match queue.pop() {
@@ -1014,8 +1053,9 @@ fn run_vt_decode_worker(
                     decoder = None;
                     inner.slot.fatal_error.store(false, Ordering::Release);
                     inner.slot.consecutive_errors.store(0, Ordering::Relaxed);
-                    queue.request_keyframe_and_clear(true);
-                    let _ = kf_tx.try_send("focus reset");
+                    if !queue.clear_to_keyframe(true) {
+                        let _ = kf_tx.try_send("focus reset");
+                    }
                 }
             }
             DecodeWork::Frame {
@@ -1037,12 +1077,14 @@ fn run_vt_decode_worker(
                 let async_fatal = inner.slot.fatal_error.swap(false, Ordering::AcqRel)
                     || inner.slot.consecutive_errors.load(Ordering::Relaxed) >= 15;
                 if async_fatal && decoder.is_some() {
+                    resets += 1;
                     inner.log("[vt] resetting decoder after fatal/consecutive callback errors".to_string());
                     decoder = None;
                     inner.slot.consecutive_errors.store(0, Ordering::Relaxed);
                     if !is_keyframe {
-                        queue.request_keyframe_and_clear(true);
-                        let _ = kf_tx.try_send("vt callback recovery");
+                        if !queue.clear_to_keyframe(true) {
+                            let _ = kf_tx.try_send("vt callback recovery");
+                        }
                         continue;
                     }
                     queue.decoder_ready.store(false, Ordering::Release);
@@ -1053,13 +1095,15 @@ fn run_vt_decode_worker(
                 }
                 if decoder.is_none() {
                     if !is_keyframe {
-                        queue.request_keyframe_and_clear(true);
-                        let _ = kf_tx.try_send("waiting for keyframe");
+                        if !queue.clear_to_keyframe(true) {
+                            let _ = kf_tx.try_send("waiting for keyframe");
+                        }
                         continue;
                     }
                     let Some(p) = cached_params.as_ref() else {
-                        queue.request_keyframe_and_clear(true);
-                        let _ = kf_tx.try_send("missing parameter sets");
+                        if !queue.clear_to_keyframe(true) {
+                            let _ = kf_tx.try_send("missing parameter sets");
+                        }
                         continue;
                     };
                     let created = match p {
@@ -1088,8 +1132,9 @@ fn run_vt_decode_worker(
                         }
                         Err(e) => {
                             inner.log(format!("[vt] session create failed: {e}"));
-                            queue.request_keyframe_and_clear(true);
-                            let _ = kf_tx.try_send("session create failed");
+                            if !queue.clear_to_keyframe(true) {
+                                let _ = kf_tx.try_send("session create failed");
+                            }
                             continue;
                         }
                     }
@@ -1098,19 +1143,23 @@ fn run_vt_decode_worker(
                     if let Err(e) = d.decode_with_pts(&data, pts) {
                         let fatal = e.is_session_fatal();
                         inner.log(format!("[vt] decode error: {e} (fatal={fatal})"));
+                        let mut keyframe_queued = false;
                         if fatal {
                             decoder = None;
-                            queue.request_keyframe_and_clear(true);
+                            keyframe_queued = queue.clear_to_keyframe(true);
                         } else if is_keyframe {
-                            queue.request_keyframe_and_clear(false);
+                            keyframe_queued = queue.clear_to_keyframe(false);
                         }
-                        let _ = kf_tx.try_send("decode error");
+                        if !keyframe_queued {
+                            let _ = kf_tx.try_send("decode error");
+                        }
                     }
                 }
             }
         }
     }
     drop(decoder);
+    resets
 }
 
 async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, mime: &str) {
@@ -1161,6 +1210,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     let mut pts_unwrapper = PtsUnwrapper::new();
     let mut last_errors_seen: u64 = 0;
     let mut last_loss_seen: u64 = 0;
+    let mut recovery = LossRecovery::default();
     let mut pkt_count: u64 = 0;
 
     while let Some(event) = track.poll().await {
@@ -1198,6 +1248,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 let first = a.push(&header, payload);
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
+                    recovery.on_loss(Instant::now());
                     let _ = kf_tx.try_send("rtp sequence gap");
                 }
                 let mut next_au = first;
@@ -1218,6 +1269,9 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                     let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
+                    if is_key {
+                        recovery.on_keyframe(Instant::now());
+                    }
                     decode_queue.push_frame(
                         DecodeWork::Frame {
                             data: au.data,
@@ -1237,6 +1291,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 let first = a.push(&header, payload);
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
+                    recovery.on_loss(Instant::now());
                     let _ = kf_tx.try_send("rtp sequence gap");
                 }
                 let mut next_au = first;
@@ -1258,6 +1313,9 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                     let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
+                    if is_key {
+                        recovery.on_keyframe(Instant::now());
+                    }
                     decode_queue.push_frame(
                         DecodeWork::Frame {
                             data: au.data,
@@ -1277,6 +1335,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 let first = a.push(&header, payload);
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
+                    recovery.on_loss(Instant::now());
                     let _ = kf_tx.try_send("rtp sequence gap");
                 }
                 let mut next_au = first;
@@ -1293,6 +1352,9 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                     let has_params = params.is_some();
                     let pts = pts_unwrapper.unwrap(au.timestamp);
                     let is_key = au.is_keyframe;
+                    if is_key {
+                        recovery.on_keyframe(Instant::now());
+                    }
                     decode_queue.push_frame(
                         DecodeWork::Frame {
                             data: au.stream,
@@ -1313,10 +1375,24 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
 
     decode_queue.shutdown();
     drop(kf_tx);
-    if let Some(handle) = decode_thread {
-        let _ = handle.join();
-    }
-    inner.log(format!("[video-loop] ended after {pkt_count} packets"));
+    let resets = decode_thread.and_then(|handle| handle.join().ok()).unwrap_or(0);
+    let reorder = match &assembler {
+        Assembler::H264(a) => a.reorder_stats(),
+        Assembler::Hevc(a) => a.reorder_stats(),
+        Assembler::Av1(a) => a.reorder_stats(),
+    };
+    let snap = inner.stats.snapshot();
+    inner.log(format!(
+        "[video-loop] ended after {pkt_count} packets: gaps={} healed={} late={} loss_drops={last_loss_seen} nacks={} rtx={} idr_recoveries={} idr_avg_ms={} idr_max_ms={} decoder_resets={resets}",
+        reorder.gaps_opened,
+        reorder.gaps_healed,
+        reorder.late_packets,
+        snap.nacks_sent,
+        snap.rtx_received,
+        recovery.count,
+        recovery.avg_ms(),
+        recovery.max.as_millis(),
+    ));
 }
 
 fn push_audio_frames(inner: &SessionInner, output_tried: &mut bool, samples: &[f32]) {
@@ -1876,7 +1952,7 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
                 let report = pc
                     .get_stats(Instant::now(), webrtc::peer_connection::StatsSelector::None)
                     .await;
-                let mut found: Option<(u64, u64, u64, u64)> = None;
+                let mut found: Option<(u64, u64, u64, u64, u64, u64)> = None;
                 for stats in report.iter() {
                     if let webrtc::peer_connection::RTCStatsReportEntry::InboundRtp(s) = stats {
                         let media = format!("{:?}", s.received_rtp_stream_stats.rtp_stream_stats.kind);
@@ -1886,14 +1962,20 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
                                 s.frames_per_second.round() as u64,
                                 s.received_rtp_stream_stats.packets_received,
                                 s.received_rtp_stream_stats.packets_lost.max(0) as u64,
+                                u64::from(s.nack_count),
+                                s.retransmitted_packets_received,
                             ));
                             break;
                         }
                     }
                 }
-                let Some((bytes, received, pkts_recv, pkts_lost)) = found else { continue };
+                let Some((bytes, received, pkts_recv, pkts_lost, nacks, rtx)) = found else { continue };
                 let decoded = inner2.slot.decoded.load(Ordering::Relaxed);
-                inner2.stats.update(|s| s.frames_decoded_total = decoded);
+                inner2.stats.update(|s| {
+                    s.frames_decoded_total = decoded;
+                    s.nacks_sent = nacks;
+                    s.rtx_received = rtx;
+                });
                 let now = Instant::now();
                 if let Some((pt, pb, pd, pr, pl)) = prev {
                     let elapsed = now.duration_since(pt).as_secs_f64().max(0.001);
@@ -2900,6 +2982,63 @@ mod tests {
         assert!(kf_rx.try_recv().is_err(), "P-frame after recovery IDR must not stay locked out");
         assert!(matches!(q.pop(), DecodeWork::Frame { pts: 101, is_keyframe: true, .. }));
         assert!(matches!(q.pop(), DecodeWork::Frame { pts: 102, is_keyframe: false, .. }));
+    }
+
+    fn queue_frame(q: &DecodeQueue, pts: i64, is_keyframe: bool, kf_tx: &mpsc::Sender<&'static str>) {
+        let frame = DecodeWork::Frame { data: vec![pts as u8], pts, is_keyframe, params_gen: 1, params: None };
+        q.push_frame(frame, is_keyframe, false, kf_tx);
+    }
+
+    #[test]
+    fn decode_queue_reset_keeps_queued_keyframe_and_followers() {
+        let q = DecodeQueue::new();
+        let (kf_tx, mut kf_rx) = mpsc::channel::<&'static str>(8);
+        q.mark_decoder_ready();
+        queue_frame(&q, 20, true, &kf_tx);
+        queue_frame(&q, 21, false, &kf_tx);
+        q.push_reset();
+
+        assert!(q.clear_to_keyframe(true));
+        assert!(!q.decoder_ready.load(Ordering::Acquire));
+        queue_frame(&q, 22, false, &kf_tx);
+        assert!(kf_rx.try_recv().is_err());
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 20, is_keyframe: true, .. }));
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 21, .. }));
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 22, .. }));
+    }
+
+    #[test]
+    fn decode_queue_reset_without_keyframe_still_waits_for_one() {
+        let q = DecodeQueue::new();
+        let (kf_tx, mut kf_rx) = mpsc::channel::<&'static str>(8);
+        q.mark_decoder_ready();
+        queue_frame(&q, 30, false, &kf_tx);
+
+        assert!(!q.clear_to_keyframe(true));
+        assert!(q.state.lock().unwrap().items.is_empty());
+        queue_frame(&q, 31, false, &kf_tx);
+        assert_eq!(kf_rx.try_recv().ok(), Some("waiting for keyframe"));
+
+        queue_frame(&q, 32, true, &kf_tx);
+        assert!(matches!(q.pop(), DecodeWork::Frame { pts: 32, .. }));
+        assert!(!q.clear_to_keyframe(true), "a consumed keyframe must not be reused");
+        q.shutdown();
+        assert!(!q.clear_to_keyframe(true));
+        assert!(matches!(q.pop(), DecodeWork::Shutdown));
+    }
+
+    #[test]
+    fn loss_recovery_times_first_loss_to_keyframe() {
+        let t0 = Instant::now();
+        let mut r = LossRecovery::default();
+        r.on_keyframe(t0);
+        assert_eq!((r.count, r.avg_ms()), (0, 0));
+        r.on_loss(t0);
+        r.on_loss(t0 + Duration::from_millis(50));
+        r.on_keyframe(t0 + Duration::from_millis(120));
+        r.on_loss(t0 + Duration::from_millis(1000));
+        r.on_keyframe(t0 + Duration::from_millis(1080));
+        assert_eq!((r.count, r.avg_ms(), r.max.as_millis()), (2, 100, 120));
     }
 
     #[test]

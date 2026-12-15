@@ -42,6 +42,30 @@ struct BufferedPacket {
     payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReorderStats {
+    pub gaps_opened: u64,
+    pub gaps_healed: u64,
+    pub late_packets: u64,
+}
+
+enum ReorderEvent {
+    GapOpened,
+    GapHealed,
+    LatePacket,
+}
+
+impl ReorderStats {
+    #[cold]
+    fn record(&mut self, event: ReorderEvent) {
+        match event {
+            ReorderEvent::GapOpened => self.gaps_opened += 1,
+            ReorderEvent::GapHealed => self.gaps_healed += 1,
+            ReorderEvent::LatePacket => self.late_packets += 1,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReorderQueue {
     expected_seq: Option<u16>,
@@ -55,6 +79,7 @@ enum OrderedItem<'a> {
     Borrowed(RtpHeader, &'a [u8]),
     Owned(BufferedPacket),
     Gap(u32),
+    Event(ReorderEvent),
 }
 
 impl ReorderQueue {
@@ -78,6 +103,7 @@ impl ReorderQueue {
 
         let diff = header.sequence.wrapping_sub(expected) as i16;
         if diff < 0 {
+            deliver(OrderedItem::Event(ReorderEvent::LatePacket));
             return;
         }
         if diff == 0 {
@@ -88,6 +114,7 @@ impl ReorderQueue {
                 self.drain_ready(&mut deliver);
                 if self.buffered_count == 0 {
                     self.gap_origin_ts = None;
+                    deliver(OrderedItem::Event(ReorderEvent::GapHealed));
                 }
             }
             return;
@@ -106,6 +133,7 @@ impl ReorderQueue {
                     self.buffered_count += 1;
                 }
                 if self.gap_origin_ts.is_none() {
+                    deliver(OrderedItem::Event(ReorderEvent::GapOpened));
                     self.gap_origin_ts = Some(self.last_in_order_ts.unwrap_or(header.timestamp));
                 }
                 self.slots[idx] = Some(BufferedPacket { header, payload: payload.to_vec() });
@@ -176,7 +204,7 @@ impl ReorderQueue {
             deliver(OrderedItem::Gap(next_ts));
             self.expected_seq = Some(next_seq);
             self.drain_ready(deliver);
-            self.refresh_gap_origin();
+            self.refresh_gap_origin(deliver);
         } else {
             self.clear_all();
         }
@@ -193,7 +221,10 @@ impl ReorderQueue {
         deliver(OrderedItem::Borrowed(header, payload));
     }
 
-    fn refresh_gap_origin(&mut self) {
+    fn refresh_gap_origin<'a, F>(&mut self, deliver: &mut F)
+    where
+        F: FnMut(OrderedItem<'a>),
+    {
         if self.buffered_count == 0 || self.slots.is_empty() {
             self.gap_origin_ts = None;
             return;
@@ -204,6 +235,7 @@ impl ReorderQueue {
             if let Some(pkt) = &self.slots[idx] {
                 if pkt.header.sequence == cur {
                     self.gap_origin_ts = Some(pkt.header.timestamp);
+                    deliver(OrderedItem::Event(ReorderEvent::GapOpened));
                     return;
                 }
             }
@@ -228,6 +260,7 @@ pub struct H264Assembler {
     pub params_generation: u64,
     pub loss_drops: u64,
     reorder: ReorderQueue,
+    reorder_stats: ReorderStats,
     current_buf: Vec<u8>,
     nal_count: usize,
     current_ts: Option<u32>,
@@ -251,6 +284,7 @@ impl H264Assembler {
             OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
             OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
         });
         self.reorder = reorder;
         self.ready.pop_front()
@@ -258,6 +292,10 @@ impl H264Assembler {
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
         self.ready.pop_front()
+    }
+
+    pub fn reorder_stats(&self) -> ReorderStats {
+        self.reorder_stats
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -442,6 +480,7 @@ pub struct HevcAssembler {
     pub params_generation: u64,
     pub loss_drops: u64,
     reorder: ReorderQueue,
+    reorder_stats: ReorderStats,
     current_buf: Vec<u8>,
     nal_count: usize,
     current_ts: Option<u32>,
@@ -473,6 +512,7 @@ impl HevcAssembler {
             OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
             OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
         });
         self.reorder = reorder;
         self.ready.pop_front()
@@ -480,6 +520,10 @@ impl HevcAssembler {
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
         self.ready.pop_front()
+    }
+
+    pub fn reorder_stats(&self) -> ReorderStats {
+        self.reorder_stats
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -1019,6 +1063,7 @@ pub struct Av1Assembler {
     pub params_generation: u64,
     pub loss_drops: u64,
     reorder: ReorderQueue,
+    reorder_stats: ReorderStats,
     obu_count: usize,
     current_stream: Vec<u8>,
     current_ts: Option<u32>,
@@ -1045,6 +1090,7 @@ impl Av1Assembler {
             OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
             OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
             OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
         });
         self.reorder = reorder;
         self.ready.pop_front()
@@ -1052,6 +1098,10 @@ impl Av1Assembler {
 
     pub fn drain_extra(&mut self) -> Option<Av1AccessUnit> {
         self.ready.pop_front()
+    }
+
+    pub fn reorder_stats(&self) -> ReorderStats {
+        self.reorder_stats
     }
 
     fn on_gap(&mut self, next_ts: u32) {
@@ -1424,11 +1474,30 @@ mod tests {
     }
 
     #[test]
+    fn reorder_stats_separate_healed_abandoned_and_late() {
+        let nal = [0x41u8, 0xAA];
+        let mut a = H264Assembler::new();
+        for (marker, ts, seq) in [(false, 1000, 1), (true, 1000, 3), (false, 1000, 2)] {
+            let _ = a.push(&hdr(marker, ts, seq), &nal);
+        }
+        assert_eq!(a.reorder_stats(), ReorderStats { gaps_opened: 1, gaps_healed: 1, late_packets: 0 });
+        assert_eq!(a.loss_drops, 0);
+
+        for (marker, ts, seq) in [(false, 2000, 4), (true, 2000, 6), (true, 3000, 7)] {
+            let _ = a.push(&hdr(marker, ts, seq), &nal);
+        }
+        assert_eq!(a.loss_drops, 1);
+        assert!(a.push(&hdr(false, 2000, 5), &nal).is_none());
+        assert_eq!(a.reorder_stats(), ReorderStats { gaps_opened: 2, gaps_healed: 1, late_packets: 1 });
+    }
+
+    #[test]
     fn in_order_packets_never_allocate_reorder_slots() {
         let mut a = HevcAssembler::new();
         for seq in 1..=200u16 {
             let _ = a.push(&hdr(seq % 10 == 0, (seq as u32 / 10) * 1500, seq), &[0x02, 0x01, 0xAA, 0xBB]);
         }
         assert_eq!(a.reorder.slots.capacity(), 0);
+        assert_eq!(a.reorder_stats(), ReorderStats::default());
     }
 }
