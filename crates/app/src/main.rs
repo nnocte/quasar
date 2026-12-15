@@ -827,6 +827,45 @@ fn apply_full_visible_window_frame(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
+fn window_restorable_frame(window: &Window) -> Option<[f64; 4]> {
+    use objc2_app_kit::NSView;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
+    let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+    let f = content_view.window()?.frame();
+    Some([f.origin.x, f.origin.y, f.size.width, f.size.height])
+}
+
+#[cfg(target_os = "macos")]
+fn apply_window_restorable_frame(window: &Window, frame: [f64; 4]) {
+    use objc2_app_kit::NSView;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    let content_view: &NSView = unsafe { &*(appkit.ns_view.as_ptr().cast::<NSView>()) };
+    if let Some(ns_win) = content_view.window() {
+        let rect = NSRect::new(NSPoint::new(frame[0], frame[1]), NSSize::new(frame[2], frame[3]));
+        ns_win.setFrame_display(rect, true);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_restorable_frame(_window: &Window) -> Option<[f64; 4]> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_window_restorable_frame(_window: &Window, _frame: [f64; 4]) {}
+
+fn frames_match(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.5)
+}
+
+#[cfg(target_os = "macos")]
 fn window_ns_window_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
     use objc2::rc::Retained;
     use objc2_app_kit::NSView;
@@ -3619,6 +3658,8 @@ struct App {
     smoke_started: bool,
     last_control_flow_until: Option<Instant>,
     restore_presentation_opts_pending: bool,
+    pre_stream_frame: Option<[f64; 4]>,
+    restore_frame_deadline: Option<Instant>,
     _instance_lock: std::fs::File,
     _runtime: tokio::runtime::Runtime,
 }
@@ -3749,7 +3790,16 @@ impl App {
             &server_name,
         );
         let phys = window.inner_size();
+        let pending_frame = self.pre_stream_frame.take();
+        self.restore_frame_deadline = None;
         let fullscreen_active = if settings.fullscreen {
+            self.pre_stream_frame = pending_frame.or_else(|| {
+                window
+                    .fullscreen()
+                    .is_none()
+                    .then(|| window_restorable_frame(&window))
+                    .flatten()
+            });
             enter_stream_fullscreen(&window)
         } else {
             false
@@ -3862,6 +3912,9 @@ impl App {
         drop(streaming);
         if let Some(window) = &self.window {
             self.restore_presentation_opts_pending = !exit_stream_fullscreen(window);
+            if self.pre_stream_frame.is_some() {
+                self.restore_frame_deadline = Some(Instant::now() + Duration::from_secs(5));
+            }
             window.request_redraw();
         }
         self.bg_pause.store(false, Ordering::Release);
@@ -3881,6 +3934,39 @@ impl App {
                 g.phase = Phase::Library;
             }
         }
+    }
+
+    // WHY: winit re-applies its windowWillEnterFullScreen zoom state on exit; HideDock shifts visibleFrame mid-toggle so AppKit un-zooms to a stale smaller user frame.
+    fn drive_window_frame_restore(&mut self) {
+        let (Some(target), Some(deadline)) = (self.pre_stream_frame, self.restore_frame_deadline) else {
+            return;
+        };
+        let Some(window) = self.window.clone() else { return };
+        let now = Instant::now();
+        if now >= deadline {
+            self.pre_stream_frame = None;
+            self.restore_frame_deadline = None;
+            return;
+        }
+        if window.fullscreen().is_none() {
+            match window_restorable_frame(&window) {
+                Some(cur) if frames_match(cur, target) => {
+                    if !self.restore_presentation_opts_pending {
+                        self.pre_stream_frame = None;
+                        self.restore_frame_deadline = None;
+                        return;
+                    }
+                }
+                Some(_) => apply_window_restorable_frame(&window, target),
+                None => {
+                    self.pre_stream_frame = None;
+                    self.restore_frame_deadline = None;
+                    return;
+                }
+            }
+        }
+        let retry = now + Duration::from_millis(100);
+        self.next_ui_repaint = Some(self.next_ui_repaint.map_or(retry, |d| d.min(retry)));
     }
 
     fn commit_live_bitrate(&mut self, persist: bool) {
@@ -4695,6 +4781,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.restore_presentation_opts_pending && apply_game_presentation_options(false) {
                     self.restore_presentation_opts_pending = false;
                 }
+                self.drive_window_frame_restore();
                 if let Some(s) = self.surface.as_mut() {
                     s.size = (size.width, size.height);
                     s.config.width = size.width.max(1);
@@ -4834,6 +4921,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.next_ui_repaint = Some(self.next_ui_repaint.map_or(retry, |d| d.min(retry)));
             }
         }
+        self.drive_window_frame_restore();
         let parts = self.shared.lock().unwrap().stream_parts.take();
         if let Some(parts) = parts {
             self.start_streaming(parts);
@@ -5437,6 +5525,8 @@ fn main() {
         smoke_started: false,
         last_control_flow_until: None,
         restore_presentation_opts_pending: false,
+        pre_stream_frame: None,
+        restore_frame_deadline: None,
         _instance_lock: instance_lock,
         _runtime: runtime,
     };

@@ -234,19 +234,84 @@ fn parse_controller(v: &Value) -> bool {
     false
 }
 
+const PLATFORM_SUFFIXES: &[&str] = &[
+    "steam",
+    "epic",
+    "epic games",
+    "epic games store",
+    "egs",
+    "battle.net",
+    "battlenet",
+    "blizzard",
+    "origin",
+    "ea",
+    "ea app",
+    "ea play",
+    "ubisoft",
+    "ubisoft connect",
+    "uplay",
+    "rockstar",
+    "rockstar games",
+    "rockstar games launcher",
+    "xbox",
+    "microsoft",
+    "microsoft store",
+    "game pass",
+    "pc game pass",
+    "xbox game pass",
+    "gog",
+    "gog.com",
+    "gog galaxy",
+    "riot",
+    "riot games",
+    "wargaming",
+    "wargaming.net",
+    "gaijin",
+    "gaijin.net",
+    "vk play",
+    "lesta",
+    "mail.ru",
+    "bethesda",
+    "bethesda.net",
+    "arc",
+    "itch.io",
+];
+
+fn strip_platform_suffix(raw: &str, platform_name: Option<&str>) -> String {
+    let mut name = raw.trim();
+    loop {
+        let Some(close) = name.chars().last().filter(|c| matches!(c, ')' | ']')) else { break };
+        let open = if close == ')' { '(' } else { '[' };
+        let Some(start) = name.rfind(open) else { break };
+        let inner = name[start + 1..name.len() - 1].trim();
+        let head = name[..start].trim_end();
+        let is_platform = PLATFORM_SUFFIXES.iter().any(|p| inner.eq_ignore_ascii_case(p))
+            || platform_name.is_some_and(|p| !p.trim().is_empty() && inner.eq_ignore_ascii_case(p.trim()));
+        let stripped =
+            head.trim_end_matches(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}' || c.is_whitespace());
+        if !is_platform || stripped.is_empty() {
+            break;
+        }
+        name = stripped;
+    }
+    name.to_string()
+}
+
 pub fn parse_game(v: &Value) -> Option<GameSummary> {
     let id = match v.get("id").or_else(|| v.get("appId")) {
         Some(Value::Number(n)) => n.as_u64()?,
         Some(Value::String(s)) => s.parse().ok()?,
         _ => return None,
     };
-    let name = ["name", "title"]
-        .iter()
-        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
-        .unwrap_or("Unknown")
-        .to_string();
-    let image_url = find_image_url(v);
     let (platform_id, platform_ids, platform_name) = parse_platform_info(v);
+    let name = strip_platform_suffix(
+        ["name", "title"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+            .unwrap_or("Unknown"),
+        platform_name.as_deref(),
+    );
+    let image_url = find_image_url(v);
     let genre_ids = parse_u64_list(v, &["genre", "genres"]);
     let is_free = parse_is_free(v);
     let controller = parse_controller(v);
@@ -3560,6 +3625,20 @@ mod tests {
         assert_eq!(classify_region("Brazil"), "South America");
         assert_eq!(classify_region("br"), "South America");
         assert_eq!(classify_region("jp"), "Other");
+    }
+
+    #[test]
+    fn game_name_drops_trailing_platform_tag() {
+        assert_eq!(strip_platform_suffix("Cyberpunk 2077 (Steam)", None), "Cyberpunk 2077");
+        assert_eq!(strip_platform_suffix("Fortnite [Epic Games]", None), "Fortnite");
+        assert_eq!(strip_platform_suffix("Diablo IV (Battle.net) (Steam)", None), "Diablo IV");
+        assert_eq!(strip_platform_suffix("Halo - (Xbox)", None), "Halo");
+        assert_eq!(strip_platform_suffix("Some Game (Custom Store)", Some("Custom Store")), "Some Game");
+        assert_eq!(strip_platform_suffix("Doom (1993)", None), "Doom (1993)");
+        assert_eq!(strip_platform_suffix("Foo (Remastered)", Some("Steam")), "Foo (Remastered)");
+        assert_eq!(strip_platform_suffix("(Steam)", None), "(Steam)");
+        let gm = parse_game(&serde_json::json!({"id": 7, "name": "Witcher 3 (GOG)", "platform": [3]})).unwrap();
+        assert_eq!(gm.name, "Witcher 3");
     }
 
     #[test]
