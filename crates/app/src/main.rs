@@ -5593,7 +5593,34 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 }
 
+// WHY: On macOS 26+ SDK builds, AppKit enables NSApplicationUpdateCycleEnabled
+// by default, which caps NSEvent mouse polling to the display refresh rate
+// (VSync). Registering NO via registerDefaults: opts out for both `cargo run`
+// and `.app` bundles without persisting across launches, while preserving
+// `-NSApplicationUpdateCycleEnabled YES` CLI overrides for A/B testing.
+#[cfg(target_os = "macos")]
+fn disable_macos_appkit_update_cycle() {
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
+
+    autoreleasepool(|_| {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key: &NSString = ns_string!("NSApplicationUpdateCycleEnabled");
+        let value = NSNumber::numberWithBool(false);
+        let value_obj: &AnyObject = value.as_ref();
+        let dict = NSDictionary::from_slices(&[key], &[value_obj]);
+        // SAFETY: `dict` maps an `NSString` key to a valid property-list `NSNumber`
+        // boolean value, matching `NSUserDefaults.registerDefaults:` requirements.
+        unsafe {
+            defaults.registerDefaults(&dict);
+        }
+    });
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    disable_macos_appkit_update_cycle();
     quasar_media::promote_current_thread_interactive();
     install_crypto_provider();
     let lock_path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
