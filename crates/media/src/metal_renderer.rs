@@ -471,6 +471,48 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         Some(HudAtlas { texture, advance_px })
     }
 
+    struct OwnedCvTexture(CVMetalTextureRef);
+
+    // SAFETY: CVMetalTextureRef is a CoreFoundation object whose CFRelease is thread-safe.
+    unsafe impl Send for OwnedCvTexture {}
+
+    impl OwnedCvTexture {
+        fn into_raw(self) -> CVMetalTextureRef {
+            let this = std::mem::ManuallyDrop::new(self);
+            this.0
+        }
+    }
+
+    impl Drop for OwnedCvTexture {
+        fn drop(&mut self) {
+            release(self.0.cast());
+        }
+    }
+
+    struct CvTextureRelease([AtomicPtr<c_void>; 2]);
+
+    impl CvTextureRelease {
+        fn new(textures: [OwnedCvTexture; 2]) -> Self {
+            let [y, uv] = textures;
+            Self([AtomicPtr::new(y.into_raw()), AtomicPtr::new(uv.into_raw())])
+        }
+
+        fn release_now(&self) {
+            for slot in &self.0 {
+                let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+                if !ptr.is_null() {
+                    release(ptr.cast());
+                }
+            }
+        }
+    }
+
+    impl Drop for CvTextureRelease {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+
     pub struct MetalRenderer {
         device: Device,
         queue: CommandQueue,
@@ -485,7 +527,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         render_pass: RenderPassDescriptor,
         cache: CVMetalTextureCacheRef,
         pub layer: MetalLayer,
-        retained_cv_textures: VecDeque<CVMetalTextureRef>,
         upload_ring: VecDeque<Texture>,
         textures_since_flush: u64,
         pub zero_copy_textures: u64,
@@ -600,7 +641,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 render_pass,
                 cache,
                 layer,
-                retained_cv_textures: VecDeque::with_capacity(12),
                 upload_ring: VecDeque::with_capacity(12),
                 textures_since_flush: 0,
                 zero_copy_textures: 0,
@@ -693,7 +733,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             )
         }
 
-        fn cv_texture(&mut self, pb: CVPixelBufferRef, format: u64, plane: usize, w: u32, h: u32) -> RendererResult<*const TextureRef> {
+        fn cv_texture(
+            &mut self,
+            pb: CVPixelBufferRef,
+            format: u64,
+            plane: usize,
+            w: u32,
+            h: u32,
+        ) -> RendererResult<(OwnedCvTexture, *const TextureRef)> {
             if self.cache.is_null() {
                 return Err("no CVMetalTextureCache".to_string());
             }
@@ -714,25 +761,20 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if status != 0 || tex.is_null() {
                 return Err(format!("CVMetalTextureCacheCreateTextureFromImage failed ({status})"));
             }
-            self.zero_copy_textures += 1;
-            self.retained_cv_textures.push_back(tex);
-            self.textures_since_flush += 1;
+            let owned = OwnedCvTexture(tex);
             unsafe {
-                let mtl = CVMetalTextureGetTexture(tex);
+                let mtl = CVMetalTextureGetTexture(owned.0);
                 if mtl.is_null() {
                     return Err("CVMetalTextureGetTexture returned null".to_string());
                 }
-                Ok(TextureRef::from_ptr(mtl.cast()))
+                self.zero_copy_textures += 1;
+                self.textures_since_flush += 1;
+                Ok((owned, TextureRef::from_ptr(mtl.cast())))
             }
         }
 
         // WHY: run cache cleanup after commit so GPU work starts immediately.
         fn post_commit_maintenance(&mut self) {
-            while self.retained_cv_textures.len() > 6 {
-                if let Some(old) = self.retained_cv_textures.pop_front() {
-                    release(old.cast());
-                }
-            }
             if !self.cache.is_null() && self.textures_since_flush >= CACHE_FLUSH_EVERY {
                 self.textures_since_flush = 0;
                 unsafe {
@@ -770,6 +812,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             present_drawable: Option<&MetalDrawableRef>,
             y_tex: &TextureRef,
             uv_tex: &TextureRef,
+            cv_textures: Option<[OwnedCvTexture; 2]>,
             src_w: u32,
             src_h: u32,
             dst_w: u32,
@@ -793,7 +836,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 MTLLoadAction::Clear
             });
 
-            let command = self.queue.new_command_buffer_with_unretained_references();
+            let command = self.queue.new_command_buffer();
             let encoder = command.new_render_command_encoder(&self.render_pass);
             // WHY: clear texture immediately so the reusable descriptor never retains a drawable.
             attachment.set_texture(None);
@@ -865,6 +908,16 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if let Some(drawable) = present_drawable {
                 command.present_drawable(drawable);
             }
+            if let Some(cv_textures) = cv_textures {
+                let release_guard = CvTextureRelease::new(cv_textures);
+                let handler = block2::RcBlock::new(move |_cb: *mut AnyObject| {
+                    release_guard.release_now();
+                });
+                unsafe {
+                    let cb_obj = command.as_ptr() as *mut AnyObject;
+                    let _: () = msg_send![cb_obj, addCompletedHandler: &*handler];
+                }
+            }
             command.commit();
             self.last_present_ns = start.elapsed().as_secs_f64() * 1e9;
             self.post_commit_maintenance();
@@ -917,10 +970,23 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 Ok((y, self.cv_texture(frame.pixel_buffer, uv_format, 1, src_w / 2, src_h / 2)?))
             });
             match textures {
-                Ok((y_tex_ptr, uv_ptr)) => {
+                Ok(((y_cv, y_tex_ptr), (uv_cv, uv_ptr))) => {
                     let y_tex = unsafe { &*y_tex_ptr };
                     let uv_tex = unsafe { &*uv_ptr };
-                    self.encode(target, Some(drawable), y_tex, uv_tex, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    self.encode(
+                        target,
+                        Some(drawable),
+                        y_tex,
+                        uv_tex,
+                        Some([y_cv, uv_cv]),
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        adjust,
+                        full_range,
+                        is_p010,
+                    );
                     Ok(())
                 }
                 Err(_) => {
@@ -941,7 +1007,20 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                         let n = self.upload_ring.len();
                         (self.upload_ring[n - 2].clone(), self.upload_ring[n - 1].clone())
                     };
-                    self.encode(target, Some(drawable), &y_owned, &uv_owned, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    self.encode(
+                        target,
+                        Some(drawable),
+                        &y_owned,
+                        &uv_owned,
+                        None,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        adjust,
+                        full_range,
+                        is_p010,
+                    );
                     Ok(())
                 }
             }
@@ -964,14 +1043,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 } else {
                     (MTL_R8_UNORM, MTL_RG8_UNORM)
                 };
-                let y_tex = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
-                let uv_tex = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
-                let (y_ptr, uv_ptr): (*const TextureRef, *const TextureRef) = (y_tex, uv_tex);
+                let (y_cv, y_ptr) = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
+                let (uv_cv, uv_ptr) = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
                 self.encode(
                     &target,
                     None,
                     unsafe { &*y_ptr },
                     unsafe { &*uv_ptr },
+                    Some([y_cv, uv_cv]),
                     frame.width,
                     frame.height,
                     width,
@@ -1053,13 +1132,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     impl Drop for MetalRenderer {
         fn drop(&mut self) {
-            // WHY: drain in-flight unretained command buffers before freeing textures and cache.
+            // WHY: drain in-flight command buffers so completion handlers release all CVMetalTextureRefs before freeing the cache.
             let fence = self.queue.new_command_buffer();
             fence.commit();
             fence.wait_until_completed();
-            for tex in self.retained_cv_textures.drain(..) {
-                release(tex.cast());
-            }
             release(self.cache.cast());
         }
     }
@@ -1078,7 +1154,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         CAMetalLayer,
     };
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2342,5 +2418,28 @@ mod tests {
         imm.set_drawable_size(1280, 720);
         let i_res = imm.with_layer_paused(|| 99u32);
         assert_eq!(i_res, 99);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_offscreen_burst_releases_cv_textures_via_completion_handler() {
+        let mut renderer = MetalRenderer::new().expect("renderer");
+        let frame = renderer.make_test_frame(320, 180).expect("test frame");
+        let burst = 20usize;
+        for _ in 0..burst {
+            let tex = renderer.render_offscreen(&frame, 320, 180).expect("offscreen");
+            let pixels = renderer.readback_bgra(&tex);
+            let idx = (90 * 320 + 240) * 4;
+            assert!(
+                pixels[idx + 2] > 100,
+                "expected rendered gradient pixel to be bright, got B={} G={} R={}",
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2]
+            );
+        }
+        assert_eq!(renderer.zero_copy_textures, (burst * 2) as u64);
+        release_test_frame(&frame);
+        drop(renderer);
     }
 }
