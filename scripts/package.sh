@@ -38,6 +38,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    <key>NSApplicationUpdateCycleEnabled</key><false/>
     <key>NSMicrophoneUsageDescription</key><string>Quasar uses the microphone only when you enable it in Settings during a stream.</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
 </dict>
