@@ -12,6 +12,7 @@ quasar-media = { path = "../media" }
 quasar-protocol = { path = "../protocol" }
 bytes = "1.12.2"
 futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
 rtc = "0.21"

@@ -4,7 +4,7 @@ use crate::gateway::{
 use quasar_media::audio::{AudioOutput, MicCapture, OpusAudioDecoder, OpusAudioEncoder};
 use quasar_media::depacketize::{Av1Assembler, H264Assembler, HevcAssembler, RtpHeader};
 use quasar_media::vt_decoder::{FrameSlot, VtDecoder};
-use quasar_protocol::cursor::{decode_cursor_bytes, parse_cursor, CursorImage};
+use quasar_protocol::cursor::{decode_cursor_bytes, parse_cursor, CursorImage, CursorImageData};
 use quasar_protocol::gateway::{
     build_gateway_status_params, control_socket_query, normalize_refresh_rate, GatewayStatusParams, VideoCodec,
 };
@@ -269,15 +269,18 @@ impl Default for SharedStats {
     }
 }
 
+const CURSOR_CACHE_CAPACITY: usize = 128;
+
 #[derive(Debug, Clone)]
 pub struct CursorShared {
     pub name: Option<String>,
     pub x: f64,
     pub y: f64,
     pub visible: bool,
-    pub image: Option<CursorImage>,
+    pub image: Option<Arc<CursorImage>>,
     pub image_name: Option<String>,
-    pub cache: HashMap<String, CursorImage>,
+    pub cache: HashMap<String, Arc<CursorImage>>,
+    cache_order: VecDeque<String>,
     pub miss_cooldown: HashMap<String, Instant>,
 }
 
@@ -291,8 +294,42 @@ impl Default for CursorShared {
             image: None,
             image_name: None,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
             miss_cooldown: HashMap::new(),
         }
+    }
+}
+
+impl CursorShared {
+    fn touch_cache_key(&mut self, name: &str) {
+        if let Some(pos) = self.cache_order.iter().position(|k| k == name) {
+            if let Some(key) = self.cache_order.remove(pos) {
+                self.cache_order.push_back(key);
+            }
+        }
+    }
+
+    fn get_cached(&mut self, name: &str) -> Option<Arc<CursorImage>> {
+        let img = self.cache.get(name).cloned()?;
+        self.touch_cache_key(name);
+        Some(img)
+    }
+
+    fn insert_cached(&mut self, name: String, image: Arc<CursorImage>) {
+        if self.cache.contains_key(&name) {
+            self.cache.insert(name.clone(), image);
+            self.touch_cache_key(&name);
+            return;
+        }
+        while self.cache.len() >= CURSOR_CACHE_CAPACITY {
+            if let Some(evicted) = self.cache_order.pop_front() {
+                self.cache.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.cache_order.push_back(name.clone());
+        self.cache.insert(name, image);
     }
 }
 
@@ -2084,29 +2121,75 @@ fn send_gateway_status(inner: &Arc<SessionInner>) {
     inner.input.send_event(keyboard_connected());
 }
 
-fn handle_cursor_message(inner: &Arc<SessionInner>, msg: &Value) {
+fn decode_cursor_resource(resource: &str, zipped: bool) -> Option<CursorImage> {
+    let bytes = decode_cursor_bytes(resource, zipped)?;
+    let img = parse_cursor(&bytes)?;
+    match img.data {
+        CursorImageData::Png(png_bytes) => {
+            let decoded = image::load_from_memory(&png_bytes).ok()?.to_rgba8();
+            let width = decoded.width();
+            let height = decoded.height();
+            if width == 0 || height == 0 {
+                return None;
+            }
+            Some(CursorImage {
+                hotspot_x: img.hotspot_x.min(width.saturating_sub(1)),
+                hotspot_y: img.hotspot_y.min(height.saturating_sub(1)),
+                width,
+                height,
+                data: CursorImageData::Rgba {
+                    width,
+                    height,
+                    pixels: decoded.into_raw(),
+                },
+            })
+        }
+        CursorImageData::Rgba { width, height, pixels } => {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            Some(CursorImage {
+                hotspot_x: img.hotspot_x.min(width.saturating_sub(1)),
+                hotspot_y: img.hotspot_y.min(height.saturating_sub(1)),
+                width,
+                height,
+                data: CursorImageData::Rgba { width, height, pixels },
+            })
+        }
+    }
+}
+
+fn apply_cursor_message(
+    cursor: &StdMutex<CursorShared>,
+    cursor_visible: &AtomicBool,
+    msg: &Value,
+) -> (bool, Option<String>) {
+    let decoded_image = msg
+        .get("resource")
+        .and_then(|v| v.as_str())
+        .and_then(|resource| {
+            let zipped = msg.get("zipped").and_then(|v| v.as_bool()).unwrap_or(false);
+            decode_cursor_resource(resource, zipped)
+        })
+        .map(Arc::new);
+
     let mut changed_shape = false;
     let mut request_missing: Option<String> = None;
-    let mut guard = inner.cursor.lock().unwrap();
-    if let Some(resource) = msg.get("resource").and_then(|v| v.as_str()) {
-        let zipped = msg.get("zipped").and_then(|v| v.as_bool()).unwrap_or(false);
-        if let Some(bytes) = decode_cursor_bytes(resource, zipped) {
-            if let Some(img) = parse_cursor(&bytes) {
-                if let Some(res_name) = msg.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty()) {
-                    guard.cache.insert(res_name.to_string(), img.clone());
-                    guard.image_name = Some(res_name.to_string());
-                }
-                guard.image = Some(img);
-                changed_shape = true;
-            }
+    let mut guard = cursor.lock().unwrap();
+    if let Some(img) = decoded_image {
+        if let Some(res_name) = msg.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty()) {
+            guard.insert_cached(res_name.to_string(), Arc::clone(&img));
+            guard.image_name = Some(res_name.to_string());
         }
+        guard.image = Some(img);
+        changed_shape = true;
     }
     if let Some(name) = msg.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty()) {
         if guard.name.as_deref() != Some(name) {
             guard.name = Some(name.to_string());
             changed_shape = true;
         }
-        if let Some(cached) = guard.cache.get(name).cloned() {
+        if let Some(cached) = guard.get_cached(name) {
             if guard.image_name.as_deref() != Some(name) {
                 guard.image = Some(cached);
                 guard.image_name = Some(name.to_string());
@@ -2134,11 +2217,15 @@ fn handle_cursor_message(inner: &Arc<SessionInner>, msg: &Value) {
     if let Some(vis) = msg.get("isVisible").and_then(|v| v.as_bool()) {
         if guard.visible != vis {
             guard.visible = vis;
-            inner.cursor_visible.store(vis, Ordering::Release);
+            cursor_visible.store(vis, Ordering::Release);
             changed_shape = true;
         }
     }
-    drop(guard);
+    (changed_shape, request_missing)
+}
+
+fn handle_cursor_message(inner: &Arc<SessionInner>, msg: &Value) {
+    let (changed_shape, request_missing) = apply_cursor_message(&inner.cursor, &inner.cursor_visible, msg);
     if let Some(miss_name) = request_missing {
         inner.input.send_event(cursor_missed_named(&miss_name));
     }
@@ -3123,5 +3210,138 @@ mod tests {
         assert_eq!(kf_rx.try_recv().ok(), Some("decode queue overflow"));
         assert!(q.state.lock().unwrap().items.is_empty());
         assert!(q.state.lock().unwrap().need_keyframe);
+    }
+
+    fn make_cur_with_png_bytes(dir_w: u8, dir_h: u8, hx: u16, hy: u16, png_bytes: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend(0u16.to_le_bytes());
+        data.extend(2u16.to_le_bytes());
+        data.extend(1u16.to_le_bytes());
+        data.push(dir_w);
+        data.push(dir_h);
+        data.push(0);
+        data.push(0);
+        data.extend(hx.to_le_bytes());
+        data.extend(hy.to_le_bytes());
+        data.extend((png_bytes.len() as u32).to_le_bytes());
+        data.extend(22u32.to_le_bytes());
+        data.extend(png_bytes);
+        data
+    }
+
+    fn encode_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn cursor_message_decodes_png_to_cached_rgba_and_clamps_hotspot() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let png = encode_rgba_png(4, 3, [10, 20, 30, 255]);
+        // Directory advertises 32x32 with hotspot (12, 9), larger than the actual 4x3 PNG.
+        let cur = make_cur_with_png_bytes(32, 32, 12, 9, &png);
+        let b64 = STANDARD.encode(&cur);
+
+        let cursor = StdMutex::new(CursorShared::default());
+        let visible = AtomicBool::new(true);
+
+        let msg = json!({
+            "type": "cursor",
+            "name": "arrow",
+            "resource": b64,
+            "zipped": false,
+        });
+        let (changed, missing) = apply_cursor_message(&cursor, &visible, &msg);
+        assert!(changed);
+        assert_eq!(missing, None);
+
+        let first_arc = {
+            let guard = cursor.lock().unwrap();
+            assert_eq!(guard.name.as_deref(), Some("arrow"));
+            assert_eq!(guard.image_name.as_deref(), Some("arrow"));
+            let cached = guard.cache.get("arrow").expect("cached arrow cursor");
+            assert_eq!(cached.width, 4);
+            assert_eq!(cached.height, 3);
+            assert_eq!(cached.hotspot_x, 3);
+            assert_eq!(cached.hotspot_y, 2);
+            match &cached.data {
+                CursorImageData::Rgba { width, height, pixels } => {
+                    assert_eq!((*width, *height), (4, 3));
+                    assert_eq!(pixels.len(), 4 * 3 * 4);
+                    assert_eq!(&pixels[0..4], &[10, 20, 30, 255]);
+                }
+                CursorImageData::Png(_) => panic!("expected PNG cursor to be decoded to RGBA"),
+            }
+            Arc::clone(cached)
+        };
+
+        // Switch away and back by name only: must reuse the exact Arc<CursorImage> without copying pixels.
+        let _ = apply_cursor_message(&cursor, &visible, &json!({ "type": "cursor", "name": "default" }));
+        let (changed_back, missing_back) =
+            apply_cursor_message(&cursor, &visible, &json!({ "type": "cursor", "name": "arrow" }));
+        assert!(changed_back);
+        assert_eq!(missing_back, None);
+        let guard = cursor.lock().unwrap();
+        let active = guard.image.as_ref().expect("active arrow cursor");
+        assert!(Arc::ptr_eq(&first_arc, active), "cache hit should reuse Arc<CursorImage>");
+    }
+
+    #[test]
+    fn cursor_message_drops_malformed_png_without_panicking() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let cur = make_cur_with_png_bytes(16, 16, 1, 1, b"\x89PNG\r\n\x1a\nnot-a-valid-png");
+        let b64 = STANDARD.encode(&cur);
+
+        let cursor = StdMutex::new(CursorShared::default());
+        let visible = AtomicBool::new(true);
+
+        let msg = json!({
+            "type": "cursor",
+            "name": "broken",
+            "resource": b64,
+            "zipped": false,
+        });
+        let (_changed, missing) = apply_cursor_message(&cursor, &visible, &msg);
+        assert_eq!(missing.as_deref(), Some("broken"));
+        let guard = cursor.lock().unwrap();
+        assert!(guard.image.is_none());
+        assert!(!guard.cache.contains_key("broken"));
+    }
+
+    #[test]
+    fn cursor_shared_cache_evicts_lru_beyond_capacity() {
+        let mut shared = CursorShared::default();
+        let make_img = |val: u8| {
+            Arc::new(CursorImage {
+                hotspot_x: 0,
+                hotspot_y: 0,
+                width: 1,
+                height: 1,
+                data: CursorImageData::Rgba {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![val, 0, 0, 255],
+                },
+            })
+        };
+
+        for i in 0..CURSOR_CACHE_CAPACITY {
+            shared.insert_cached(format!("cur_{i}"), make_img(i as u8));
+        }
+        assert_eq!(shared.cache.len(), CURSOR_CACHE_CAPACITY);
+
+        // Touch cur_0 so cur_1 becomes the least-recently-used entry.
+        assert!(shared.get_cached("cur_0").is_some());
+        shared.insert_cached("cur_overflow".to_string(), make_img(255));
+
+        assert_eq!(shared.cache.len(), CURSOR_CACHE_CAPACITY);
+        assert!(shared.cache.contains_key("cur_0"), "recently used entry must stay");
+        assert!(!shared.cache.contains_key("cur_1"), "least-recently-used entry must be evicted");
+        assert!(shared.cache.contains_key("cur_overflow"));
     }
 }
