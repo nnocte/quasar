@@ -444,7 +444,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(3);
+            layer.set_maximum_drawable_count(if vsync { 3 } else { 2 });
 
             Ok(Self {
                 device,
@@ -505,6 +505,16 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
         pub fn layer_ptr(&self) -> *mut c_void {
             self.layer.as_ptr().cast::<c_void>()
+        }
+
+        #[cfg(test)]
+        pub(super) fn maximum_drawable_count(&self) -> u64 {
+            self.layer.maximum_drawable_count()
+        }
+
+        #[cfg(test)]
+        pub(super) fn display_sync_enabled(&self) -> bool {
+            self.layer.display_sync_enabled()
         }
 
         fn uniforms_for(
@@ -2116,5 +2126,17 @@ mod tests {
             "ImmediatePresenter drop took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vsync_configures_metal_layer_drawable_count_and_display_sync() {
+        let immediate = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
+        assert_eq!(immediate.maximum_drawable_count(), 2);
+        assert!(!immediate.display_sync_enabled());
+
+        let vsync = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
+        assert_eq!(vsync.maximum_drawable_count(), 3);
+        assert!(vsync.display_sync_enabled());
     }
 }
