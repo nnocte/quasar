@@ -16,6 +16,7 @@ use quasar_protocol::sdp::prepare_offer_sdp;
 use quasar_protocol::stream_options::{
     clamp_bitrate_mbps, resolution_for_preset, snap_auto_resolution, EncodingPreset, StreamSettings,
 };
+use arc_swap::ArcSwapOption;
 use futures_util::{SinkExt, StreamExt};
 use rtc::media::Sample;
 use rtc::rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
@@ -33,7 +34,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use webrtc::data_channel::{DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
@@ -363,11 +364,311 @@ impl RttProbeTable {
     }
 }
 
+const QUASAR_DUPLICATE_MOTION_WS_ENV: &str = "QUASAR_DUPLICATE_MOTION_WS";
+const MAX_FLUSHED_MOUSE_MOVES: usize = 16;
+const MAX_PENDING_CONTROLLER_AXES: usize = 64;
+
+fn parse_env_bool(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn read_duplicate_motion_ws_env() -> bool {
+    std::env::var(QUASAR_DUPLICATE_MOTION_WS_ENV)
+        .map(|v| parse_env_bool(&v))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMouseMove {
+    x: f64,
+    y: f64,
+    offset_x: i64,
+    offset_y: i64,
+    is_visible: bool,
+    id_cmd: u64,
+    time_tag: Option<u64>,
+}
+
+impl PendingMouseMove {
+    fn encode(self, from_udp: bool) -> String {
+        FastDeviceOp::MouseMove {
+            x: self.x,
+            y: self.y,
+            offset_x: self.offset_x,
+            offset_y: self.offset_y,
+            is_visible: self.is_visible,
+        }
+        .encode_single(self.id_cmd, from_udp, self.time_tag)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingControllerAxis {
+    id: u64,
+    axes: usize,
+    value: i32,
+    id_cmd: u64,
+    time_tag: Option<u64>,
+}
+
+impl PendingControllerAxis {
+    fn encode(self, from_udp: bool) -> String {
+        FastDeviceOp::ControllerAxes {
+            id: self.id,
+            axes: self.axes,
+            value: self.value,
+        }
+        .encode_single(self.id_cmd, from_udp, self.time_tag)
+    }
+}
+
+#[derive(Default)]
+struct MotionMailboxState {
+    flushed_moves: VecDeque<PendingMouseMove>,
+    pending_move: Option<PendingMouseMove>,
+    pending_axes: VecDeque<PendingControllerAxis>,
+}
+
+struct MotionMailbox {
+    state: StdMutex<MotionMailboxState>,
+}
+
+impl MotionMailbox {
+    fn new() -> Self {
+        Self { state: StdMutex::new(MotionMailboxState::default()) }
+    }
+
+    fn push(&self, op: FastDeviceOp, id_cmd: u64, time_tag: Option<u64>) {
+        let mut st = self.state.lock().unwrap();
+        match op {
+            FastDeviceOp::MouseMove { x, y, offset_x, offset_y, is_visible } => {
+                if let Some(prev) = st.pending_move.as_mut() {
+                    if prev.is_visible == is_visible {
+                        prev.x = x;
+                        prev.y = y;
+                        prev.offset_x = prev.offset_x.saturating_add(offset_x);
+                        prev.offset_y = prev.offset_y.saturating_add(offset_y);
+                        prev.id_cmd = id_cmd;
+                        if let Some(t) = time_tag {
+                            prev.time_tag = Some(t);
+                        }
+                        return;
+                    }
+                    // Cursor visibility boundary changed (lock/unlock): flush pending move first.
+                    let prev_move = *prev;
+                    if st.flushed_moves.len() >= MAX_FLUSHED_MOUSE_MOVES {
+                        st.flushed_moves.pop_front();
+                    }
+                    st.flushed_moves.push_back(prev_move);
+                }
+                st.pending_move = Some(PendingMouseMove {
+                    x,
+                    y,
+                    offset_x,
+                    offset_y,
+                    is_visible,
+                    id_cmd,
+                    time_tag,
+                });
+            }
+            FastDeviceOp::ControllerAxes { id, axes, value } => {
+                if let Some(existing) = st.pending_axes.iter_mut().find(|a| a.id == id && a.axes == axes) {
+                    existing.value = value;
+                    existing.id_cmd = id_cmd;
+                    if let Some(t) = time_tag {
+                        existing.time_tag = Some(t);
+                    }
+                } else {
+                    if st.pending_axes.len() >= MAX_PENDING_CONTROLLER_AXES {
+                        st.pending_axes.pop_front();
+                    }
+                    st.pending_axes.push_back(PendingControllerAxis {
+                        id,
+                        axes,
+                        value,
+                        id_cmd,
+                        time_tag,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn take_mouse_moves(&self) -> Vec<PendingMouseMove> {
+        let mut st = self.state.lock().unwrap();
+        let mut out = Vec::with_capacity(st.flushed_moves.len() + usize::from(st.pending_move.is_some()));
+        while let Some(m) = st.flushed_moves.pop_front() {
+            out.push(m);
+        }
+        if let Some(m) = st.pending_move.take() {
+            out.push(m);
+        }
+        out
+    }
+
+    fn pop_next(&self, from_udp: bool) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(m) = st.flushed_moves.pop_front() {
+            return Some(m.encode(from_udp));
+        }
+        if let Some(m) = st.pending_move.take() {
+            return Some(m.encode(from_udp));
+        }
+        if let Some(a) = st.pending_axes.pop_front() {
+            return Some(a.encode(from_udp));
+        }
+        None
+    }
+
+    fn clear(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.flushed_moves.clear();
+        st.pending_move = None;
+        st.pending_axes.clear();
+    }
+}
+
+struct InputLaneSender {
+    discrete_tx: mpsc::UnboundedSender<String>,
+    motion: Option<Arc<MotionMailbox>>,
+    from_udp: bool,
+    notify: Option<Arc<Notify>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl InputLaneSender {
+    fn direct_ws(tx: mpsc::UnboundedSender<String>) -> Arc<Self> {
+        Arc::new(Self {
+            discrete_tx: tx,
+            motion: None,
+            from_udp: false,
+            notify: None,
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn send_discrete(&self, msg: String) {
+        let _ = self.discrete_tx.send(msg);
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+    }
+
+    fn flush_mouse_moves_and_send_discrete(&self, msg: String) {
+        if let Some(mailbox) = &self.motion {
+            for mv in mailbox.take_mouse_moves() {
+                let _ = self.discrete_tx.send(mv.encode(self.from_udp));
+            }
+        }
+        let _ = self.discrete_tx.send(msg);
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+    }
+
+    fn push_motion(&self, op: FastDeviceOp, id_cmd: u64, time_tag: Option<u64>) {
+        if let Some(mailbox) = &self.motion {
+            mailbox.push(op, id_cmd, time_tag);
+            if let Some(notify) = &self.notify {
+                notify.notify_one();
+            }
+        } else {
+            let encoded = op.encode_single(id_cmd, self.from_udp, time_tag);
+            let _ = self.discrete_tx.send(encoded);
+        }
+    }
+
+    fn clear_motion(&self) {
+        if let Some(mailbox) = &self.motion {
+            mailbox.clear();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(notify) = &self.notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for InputLaneSender {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct InputLaneReceiver {
+    discrete_rx: mpsc::UnboundedReceiver<String>,
+    motion: Arc<MotionMailbox>,
+    from_udp: bool,
+    notify: Arc<Notify>,
+    closed: Arc<AtomicBool>,
+}
+
+impl InputLaneReceiver {
+    fn try_recv_fields(
+        discrete_rx: &mut mpsc::UnboundedReceiver<String>,
+        motion: &MotionMailbox,
+        from_udp: bool,
+    ) -> Option<String> {
+        // High-priority discrete lane is always drained ahead of coalesced continuous motion.
+        if let Ok(msg) = discrete_rx.try_recv() {
+            return Some(msg);
+        }
+        motion.pop_next(from_udp)
+    }
+
+    pub fn try_recv(&mut self) -> Option<String> {
+        Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp)
+    }
+
+    pub async fn recv(&mut self) -> Option<String> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(msg) = Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp) {
+                return Some(msg);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp);
+            }
+            notified.await;
+        }
+    }
+}
+
+fn coalescing_lane(from_udp: bool) -> (Arc<InputLaneSender>, InputLaneReceiver) {
+    let (discrete_tx, discrete_rx) = mpsc::unbounded_channel();
+    let motion = Arc::new(MotionMailbox::new());
+    let notify = Arc::new(Notify::new());
+    let closed = Arc::new(AtomicBool::new(false));
+    let sender = Arc::new(InputLaneSender {
+        discrete_tx,
+        motion: Some(motion.clone()),
+        from_udp,
+        notify: Some(notify.clone()),
+        closed: closed.clone(),
+    });
+    let receiver = InputLaneReceiver {
+        discrete_rx,
+        motion,
+        from_udp,
+        notify,
+        closed,
+    };
+    (sender, receiver)
+}
+
 #[derive(Clone)]
 pub struct InputSender {
-    dc_tx: Arc<StdMutex<Option<mpsc::Sender<String>>>>,
-    ws_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<String>>>>,
+    dc_tx: Arc<ArcSwapOption<InputLaneSender>>,
+    ws_tx: Arc<ArcSwapOption<InputLaneSender>>,
     dc_open: Arc<AtomicBool>,
+    duplicate_motion_to_ws: Arc<AtomicBool>,
     id_cmd: Arc<AtomicU64>,
     rtt_counter: Arc<AtomicU32>,
     rtt_probes: Arc<StdMutex<RttProbeTable>>,
@@ -386,9 +687,10 @@ impl Default for InputSender {
 impl InputSender {
     pub fn new() -> Self {
         Self {
-            dc_tx: Arc::new(StdMutex::new(None)),
-            ws_tx: Arc::new(StdMutex::new(None)),
+            dc_tx: Arc::new(ArcSwapOption::empty()),
+            ws_tx: Arc::new(ArcSwapOption::empty()),
             dc_open: Arc::new(AtomicBool::new(false)),
+            duplicate_motion_to_ws: Arc::new(AtomicBool::new(read_duplicate_motion_ws_env())),
             id_cmd: Arc::new(AtomicU64::new(0)),
             rtt_counter: Arc::new(AtomicU32::new(0)),
             rtt_probes: Arc::new(StdMutex::new(RttProbeTable::new())),
@@ -397,6 +699,14 @@ impl InputSender {
             last_cursor_x_bits: Arc::new(AtomicU64::new(0.5f64.to_bits())),
             last_cursor_y_bits: Arc::new(AtomicU64::new(0.5f64.to_bits())),
         }
+    }
+
+    pub fn set_duplicate_motion_to_ws(&self, enabled: bool) {
+        self.duplicate_motion_to_ws.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn duplicate_motion_to_ws(&self) -> bool {
+        self.duplicate_motion_to_ws.load(Ordering::Relaxed)
     }
 
     pub fn record_ping_tag(&self) -> u64 {
@@ -426,19 +736,47 @@ impl InputSender {
     }
 
     pub fn attach_ws(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.ws_tx.lock().unwrap() = Some(tx);
+        if let Some(old) = self.ws_tx.swap(Some(InputLaneSender::direct_ws(tx))) {
+            old.close();
+        }
+    }
+
+    pub fn attach_ws_lane(&self) -> InputLaneReceiver {
+        let (tx, rx) = coalescing_lane(false);
+        if let Some(old) = self.ws_tx.swap(Some(tx)) {
+            old.close();
+        }
+        rx
     }
 
     pub fn close_ws(&self) {
-        *self.ws_tx.lock().unwrap() = None;
+        if let Some(old) = self.ws_tx.swap(None) {
+            old.close();
+        }
     }
 
-    pub fn attach_dc(&self, tx: mpsc::Sender<String>) {
-        *self.dc_tx.lock().unwrap() = Some(tx);
+    pub fn attach_dc_lane(&self) -> InputLaneReceiver {
+        let (tx, rx) = coalescing_lane(true);
+        if let Some(old) = self.dc_tx.swap(Some(tx)) {
+            old.close();
+        }
+        rx
+    }
+
+    pub fn close_dc(&self) {
+        if let Some(old) = self.dc_tx.swap(None) {
+            old.close();
+        }
     }
 
     pub fn set_dc_open(&self, open: bool) {
         self.dc_open.store(open, Ordering::Release);
+        if !open {
+            let guard = self.dc_tx.load();
+            if let Some(dc) = guard.as_deref() {
+                dc.clear_motion();
+            }
+        }
     }
 
     pub fn is_dc_open(&self) -> bool {
@@ -458,32 +796,76 @@ impl InputSender {
         (now_wall - echoed_time).max(0.0)
     }
 
-    fn send_ws_raw(&self, msg: String) {
-        let guard = self.ws_tx.lock().unwrap();
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(msg);
+    fn send_ws_discrete(&self, msg: String) {
+        let guard = self.ws_tx.load();
+        if let Some(ws) = guard.as_deref() {
+            ws.send_discrete(msg);
         }
     }
 
-    fn send_dc_raw(&self, msg: String) {
+    fn send_dc_discrete(&self, msg: String) {
         if !self.dc_open.load(Ordering::Acquire) {
             return;
         }
-        let guard = self.dc_tx.lock().unwrap();
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.try_send(msg);
+        let guard = self.dc_tx.load();
+        if let Some(dc) = guard.as_deref() {
+            dc.send_discrete(msg);
+        }
+    }
+
+    fn dispatch_fast_op(&self, op: FastDeviceOp, time_tag: Option<u64>) {
+        let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
+        let dc_active = self.dc_open.load(Ordering::Acquire);
+
+        if op.is_continuous_motion() {
+            if dc_active {
+                let dc_guard = self.dc_tx.load();
+                if let Some(dc) = dc_guard.as_deref() {
+                    dc.push_motion(op, id, time_tag);
+                }
+                if self.duplicate_motion_to_ws.load(Ordering::Relaxed) {
+                    let ws_guard = self.ws_tx.load();
+                    if let Some(ws) = ws_guard.as_deref() {
+                        ws.push_motion(op, id, time_tag);
+                    }
+                }
+            } else {
+                let ws_guard = self.ws_tx.load();
+                if let Some(ws) = ws_guard.as_deref() {
+                    ws.push_motion(op, id, time_tag);
+                }
+            }
+        } else {
+            // Discrete event: always send over reliable WebSocket and mandatorily mirror onto
+            // ClientDataChannel's separate high-priority lane when dc_open is true.
+            let flush_mouse = op.requires_mouse_move_flush();
+            let (ws_str, dc_str) = op.encode_pair(id, time_tag, dc_active);
+
+            let ws_guard = self.ws_tx.load();
+            if let Some(ws) = ws_guard.as_deref() {
+                if flush_mouse {
+                    ws.flush_mouse_moves_and_send_discrete(ws_str);
+                } else {
+                    ws.send_discrete(ws_str);
+                }
+            }
+
+            if let Some(dc_msg) = dc_str {
+                let dc_guard = self.dc_tx.load();
+                if let Some(dc) = dc_guard.as_deref() {
+                    if flush_mouse {
+                        dc.flush_mouse_moves_and_send_discrete(dc_msg);
+                    } else {
+                        dc.send_discrete(dc_msg);
+                    }
+                }
+            }
         }
     }
 
     // WHY: do not update last_input_ms so synthetic keepalives never mask real user idle time.
     pub fn send_synthetic_op(&self, op: FastDeviceOp) {
-        let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
-        let dc_active = self.dc_open.load(Ordering::Acquire);
-        let (ws_str, dc_str) = op.encode_pair(id, None, dc_active);
-        self.send_ws_raw(ws_str);
-        if let Some(dc) = dc_str {
-            self.send_dc_raw(dc);
-        }
+        self.dispatch_fast_op(op, None);
     }
 
     pub fn last_cursor_pos(&self) -> (f64, f64) {
@@ -522,13 +904,7 @@ impl InputSender {
             self.last_cursor_y_bits.store(y.to_bits(), Ordering::Relaxed);
         }
         let time_tag = self.next_rtt_time_tag();
-        let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
-        let dc_active = self.dc_open.load(Ordering::Acquire);
-        let (ws_str, dc_str) = op.encode_pair(id, time_tag, dc_active);
-        self.send_ws_raw(ws_str);
-        if let Some(dc) = dc_str {
-            self.send_dc_raw(dc);
-        }
+        self.dispatch_fast_op(op, time_tag);
     }
 
     pub fn send_event(&self, mut event: OutboundEvent) {
@@ -543,37 +919,32 @@ impl InputSender {
                 .next_rtt_time_tag()
                 .or_else(|| event.value.get("time").and_then(|v| v.as_u64()));
 
-            let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
-            let dc_active = self.dc_open.load(Ordering::Acquire);
-
             if let Some(fast) = event.fast {
-                let (ws_str, dc_str) = fast.encode_pair(id, time_tag, dc_active);
-                self.send_ws_raw(ws_str);
-                if let Some(dc) = dc_str {
-                    self.send_dc_raw(dc);
-                }
+                self.dispatch_fast_op(fast, time_tag);
             } else {
+                let id = self.id_cmd.fetch_add(1, Ordering::Relaxed);
+                let dc_active = self.dc_open.load(Ordering::Acquire);
                 if let Some(t) = time_tag {
                     event.value["time"] = json!(t);
                 }
                 let (ws_val, dc_val) = envelope(&event, id);
                 if let Ok(s) = serde_json::to_string(&ws_val) {
-                    self.send_ws_raw(s);
+                    self.send_ws_discrete(s);
                 }
                 if dc_active {
                     if let Ok(s) = serde_json::to_string(&dc_val) {
-                        self.send_dc_raw(s);
+                        self.send_dc_discrete(s);
                     }
                 }
             }
         } else if let Ok(s) = serde_json::to_string(&event.value) {
-            self.send_ws_raw(s);
+            self.send_ws_discrete(s);
         }
     }
 
     pub fn send_plain(&self, value: Value) {
         if let Ok(s) = serde_json::to_string(&value) {
-            self.send_ws_raw(s);
+            self.send_ws_discrete(s);
         }
     }
 }
@@ -1916,8 +2287,7 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
     }
 
     {
-        let (dc_tx, mut dc_rx) = mpsc::channel::<String>(128);
-        inner.input.attach_dc(dc_tx);
+        let mut dc_rx = inner.input.attach_dc_lane();
         let inner_dc = inner.clone();
         let dc3 = dc.clone();
         tokio::spawn(async move {
@@ -2445,6 +2815,7 @@ impl StreamHandle {
     pub async fn detach(&self) {
         let _ = self.inner.disconnect_tx.send(true);
         self.input.set_dc_open(false);
+        self.input.close_dc();
         self.input.close_ws();
         stop_mic_capture(&self.inner);
         let old_out = self.inner.audio_out.lock().unwrap().take();
@@ -2460,6 +2831,7 @@ impl StreamHandle {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = self.inner.disconnect_tx.send(true);
         self.input.set_dc_open(false);
+        self.input.close_dc();
         self.input.close_ws();
         stop_mic_capture(&self.inner);
         let old_out = self.inner.audio_out.lock().unwrap().take();
@@ -2692,8 +3064,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
     log("[stream] control socket connected (TCP_NODELAY + QoS)".into());
 
     {
-        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<String>();
-        inner.input.attach_ws(ws_tx);
+        let mut ws_rx = inner.input.attach_ws_lane();
         tokio::spawn(async move {
             while let Some(first) = ws_rx.recv().await {
                 if ws_sink
@@ -2704,7 +3075,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
                     break;
                 }
                 for _ in 0..15 {
-                    let Ok(more) = ws_rx.try_recv() else { break };
+                    let Some(more) = ws_rx.try_recv() else { break };
                     if ws_sink
                         .feed(tokio_tungstenite::tungstenite::Message::Text(more.into()))
                         .await
@@ -2933,10 +3304,8 @@ mod tests {
     #[test]
     fn send_fast_matches_send_event_and_records_cursor_and_dc() {
         let sender = InputSender::new();
-        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<String>();
-        let (dc_tx, mut dc_rx) = mpsc::channel::<String>(16);
-        sender.attach_ws(ws_tx);
-        sender.attach_dc(dc_tx);
+        let mut ws_rx = sender.attach_ws_lane();
+        let mut dc_rx = sender.attach_dc_lane();
         sender.set_dc_open(true);
 
         sender.send_fast(FastDeviceOp::MouseMove {
@@ -2949,27 +3318,35 @@ mod tests {
         assert_eq!(sender.last_cursor_pos(), (0.75, 0.25));
         assert!(sender.recently_active(Duration::from_secs(5)));
 
-        let ws: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws")).unwrap();
+        // Continuous motion is DC-only when dc_open is true (default).
+        assert!(ws_rx.try_recv().is_none());
         let dc: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc")).unwrap();
-        assert_eq!(ws["type"], "mouse");
-        assert_eq!(ws["action"], "move");
-        assert_eq!(ws["X"], 0.75);
-        assert_eq!(ws["Y"], 0.25);
-        assert_eq!(ws["offsetX"], 4);
-        assert_eq!(ws["offsetY"], -3);
-        assert_eq!(ws["isVisible"], false);
-        assert_eq!(ws["from_udp"], false);
+        assert_eq!(dc["type"], "mouse");
+        assert_eq!(dc["action"], "move");
+        assert_eq!(dc["X"], 0.75);
+        assert_eq!(dc["Y"], 0.25);
+        assert_eq!(dc["offsetX"], 4);
+        assert_eq!(dc["offsetY"], -3);
+        assert_eq!(dc["isVisible"], false);
         assert_eq!(dc["from_udp"], true);
-        assert_eq!(ws["id_cmd"], dc["id_cmd"]);
+
+        // Discrete events go to both WS and DC with matching id_cmd.
+        sender.send_fast(FastDeviceOp::MouseButton { is_pressed: true, btn: 0 });
+        let ws: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws")).unwrap();
+        let dc_btn: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc btn")).unwrap();
+        assert_eq!(ws["type"], "mouse");
+        assert_eq!(ws["action"], "button");
+        assert_eq!(ws["from_udp"], false);
+        assert_eq!(dc_btn["from_udp"], true);
+        assert_eq!(ws["id_cmd"], dc_btn["id_cmd"]);
     }
 
     #[test]
     fn dc_not_queued_before_open() {
         let sender = InputSender::new();
-        let (dc_tx, mut dc_rx) = mpsc::channel::<String>(16);
-        sender.attach_dc(dc_tx);
+        let mut dc_rx = sender.attach_dc_lane();
         sender.send_event(mouse_move(0.1, 0.2, 5, 5, false));
-        assert!(dc_rx.try_recv().is_err());
+        assert!(dc_rx.try_recv().is_none());
 
         sender.set_dc_open(true);
         sender.send_event(mouse_move(0.1, 0.2, 5, 5, false));
@@ -3343,5 +3720,396 @@ mod tests {
         assert!(shared.cache.contains_key("cur_0"), "recently used entry must stay");
         assert!(!shared.cache.contains_key("cur_1"), "least-recently-used entry must be evicted");
         assert!(shared.cache.contains_key("cur_overflow"));
+    }
+
+    #[test]
+    fn continuous_motion_routes_dc_only_when_open_and_ws_fallback_when_closed() {
+        let sender = InputSender::new();
+        let mut ws_rx = sender.attach_ws_lane();
+        let mut dc_rx = sender.attach_dc_lane();
+
+        // dc_open == true -> MouseMove and ControllerAxes go only to DC.
+        sender.set_dc_open(true);
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.4,
+            y: 0.6,
+            offset_x: 3,
+            offset_y: -2,
+            is_visible: false,
+        });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 0, value: 16000 });
+        assert!(ws_rx.try_recv().is_none(), "continuous motion must not enqueue on ws_tx when dc_open");
+
+        let m1: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc move")).unwrap();
+        let m2: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc axis")).unwrap();
+        assert_eq!(m1["action"], "move");
+        assert_eq!(m1["from_udp"], true);
+        assert_eq!(m2["action"], "axes");
+        assert_eq!(m2["from_udp"], true);
+        assert!(dc_rx.try_recv().is_none());
+
+        // Runtime fallback toggle duplicates continuous motion onto WS as well.
+        sender.set_duplicate_motion_to_ws(true);
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            offset_x: 1,
+            offset_y: 1,
+            is_visible: true,
+        });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 1, value: -8000 });
+        let ws_mv: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws dup move")).unwrap();
+        let ws_ax: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws dup axis")).unwrap();
+        let dc_mv: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc dup move")).unwrap();
+        let dc_ax: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc dup axis")).unwrap();
+        assert_eq!(ws_mv["from_udp"], false);
+        assert_eq!(ws_ax["from_udp"], false);
+        assert_eq!(dc_mv["from_udp"], true);
+        assert_eq!(dc_ax["from_udp"], true);
+        sender.set_duplicate_motion_to_ws(false);
+
+        // dc_open == false -> continuous motion falls back to WS.
+        sender.set_dc_open(false);
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.2,
+            y: 0.3,
+            offset_x: 7,
+            offset_y: -4,
+            is_visible: true,
+        });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 2, axes: 3, value: 4096 });
+        assert!(dc_rx.try_recv().is_none());
+        let fb_mv: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws fallback move")).unwrap();
+        let fb_ax: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws fallback axis")).unwrap();
+        assert_eq!(fb_mv["action"], "move");
+        assert_eq!(fb_mv["from_udp"], false);
+        assert_eq!(fb_ax["action"], "axes");
+        assert_eq!(fb_ax["from_udp"], false);
+    }
+
+    #[test]
+    fn discrete_events_mandatorily_mirror_to_dc_high_priority_and_survive_bursty_motion() {
+        let sender = InputSender::new();
+        let mut ws_rx = sender.attach_ws_lane();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        // Flood 1000 Hz bursty motion interspersed with all 5 discrete variants.
+        let discrete_ops = [
+            FastDeviceOp::MouseButton { is_pressed: true, btn: 0 },
+            FastDeviceOp::KeyboardButton { code: 0x57, is_pressed: true },
+            FastDeviceOp::MouseWheel { delta_y: 1 },
+            FastDeviceOp::ControllerButton { id: 1, button: 0, value: 1.0 },
+            FastDeviceOp::ControllerPad { id: 1, hat: 4 },
+        ];
+
+        for i in 0..500 {
+            sender.send_fast(FastDeviceOp::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                offset_x: 1,
+                offset_y: -1,
+                is_visible: false,
+            });
+            sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 0, value: i });
+            if i < discrete_ops.len() as i32 {
+                sender.send_fast(discrete_ops[i as usize]);
+            }
+        }
+
+        // All 5 discrete events must arrive on WS with zero motion frames.
+        let mut ws_msgs = Vec::new();
+        while let Some(m) = ws_rx.try_recv() {
+            ws_msgs.push(serde_json::from_str::<Value>(&m).unwrap());
+        }
+        assert_eq!(ws_msgs.len(), 5);
+        for msg in &ws_msgs {
+            assert_eq!(msg["from_udp"], false);
+            assert_ne!(msg["action"], "move");
+            assert_ne!(msg["action"], "axes");
+        }
+
+        // On DC, all 5 discrete events must survive (zero drops) and drain ahead of trailing motion.
+        let mut dc_msgs = Vec::new();
+        while let Some(m) = dc_rx.try_recv() {
+            dc_msgs.push(serde_json::from_str::<Value>(&m).unwrap());
+        }
+        let dc_discrete: Vec<&Value> = dc_msgs
+            .iter()
+            .filter(|v| v["action"] != "move" && v["action"] != "axes")
+            .collect();
+        assert_eq!(dc_discrete.len(), 5, "bursty motion must never drop or evict discrete events");
+        for msg in &dc_discrete {
+            assert_eq!(msg["from_udp"], true);
+        }
+
+        // The last two DC messages should be the trailing coalesced MouseMove and ControllerAxes.
+        let last_two = &dc_msgs[dc_msgs.len() - 2..];
+        assert_eq!(last_two[0]["action"], "move");
+        assert_eq!(last_two[1]["action"], "axes");
+        assert_eq!(last_two[1]["value"], 499);
+    }
+
+    #[test]
+    fn mouse_move_coalesces_deltas_when_is_visible_matches_and_preserves_rtt_tag() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        // Send 32 matching MouseMove events so the 30th carries an RTT probe tag and 31-32 coalesce after it.
+        for i in 1..=32i64 {
+            sender.send_fast(FastDeviceOp::MouseMove {
+                x: i as f64 / 100.0,
+                y: (i * 2) as f64 / 100.0,
+                offset_x: 2,
+                offset_y: -3,
+                is_visible: false,
+            });
+        }
+
+        let msg: Value = serde_json::from_str(&dc_rx.try_recv().expect("single coalesced move")).unwrap();
+        assert!(dc_rx.try_recv().is_none(), "all 32 matching moves should coalesce into 1");
+        assert_eq!(msg["X"], 0.32);
+        assert_eq!(msg["Y"], 0.64);
+        assert_eq!(msg["offsetX"], 64);
+        assert_eq!(msg["offsetY"], -96);
+        assert_eq!(msg["isVisible"], false);
+        assert_eq!(msg["from_udp"], true);
+        let t = msg["time"].as_f64().expect("coalesced move must preserve RTT probe tag");
+        let rtt = sender.resolve_rtt_ms(t);
+        assert!((0.0..500.0).contains(&rtt));
+    }
+
+    #[test]
+    fn mouse_move_flushes_on_is_visible_transition_without_coalescing_across_boundary() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        // Two unlocked moves (is_visible: true).
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.1,
+            y: 0.2,
+            offset_x: 5,
+            offset_y: 6,
+            is_visible: true,
+        });
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.3,
+            y: 0.4,
+            offset_x: 7,
+            offset_y: -2,
+            is_visible: true,
+        });
+        // Cursor locks (is_visible: false) — must flush the visible move first!
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.3,
+            y: 0.4,
+            offset_x: 10,
+            offset_y: 20,
+            is_visible: false,
+        });
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.3,
+            y: 0.4,
+            offset_x: -3,
+            offset_y: 5,
+            is_visible: false,
+        });
+
+        let first: Value = serde_json::from_str(&dc_rx.try_recv().expect("flushed visible move")).unwrap();
+        let second: Value = serde_json::from_str(&dc_rx.try_recv().expect("locked move")).unwrap();
+        assert!(dc_rx.try_recv().is_none());
+
+        assert_eq!(first["isVisible"], true);
+        assert_eq!(first["X"], 0.3);
+        assert_eq!(first["Y"], 0.4);
+        assert_eq!(first["offsetX"], 12);
+        assert_eq!(first["offsetY"], 4);
+
+        assert_eq!(second["isVisible"], false);
+        assert_eq!(second["offsetX"], 7);
+        assert_eq!(second["offsetY"], 25);
+    }
+
+    #[test]
+    fn mouse_button_and_wheel_flush_pending_move_ahead_while_keyboard_does_not() {
+        let sender = InputSender::new();
+        let mut ws_rx = sender.attach_ws_lane();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        // 1. DC active: MouseMove -> MouseMove -> MouseButton flushes move ahead of button on DC.
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.2, y: 0.2, offset_x: 3, offset_y: 1, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.6, y: 0.7, offset_x: 4, offset_y: 2, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseButton { is_pressed: true, btn: 0 });
+
+        let dc1: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc flushed move")).unwrap();
+        let dc2: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc button")).unwrap();
+        assert!(dc_rx.try_recv().is_none());
+        assert_eq!(dc1["action"], "move");
+        assert_eq!(dc1["X"], 0.6);
+        assert_eq!(dc1["offsetX"], 7);
+        assert_eq!(dc1["offsetY"], 3);
+        assert_eq!(dc2["action"], "button");
+
+        // WS only receives the button (no motion frame when dc_open == true).
+        let ws1: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws button")).unwrap();
+        assert_eq!(ws1["action"], "button");
+        assert!(ws_rx.try_recv().is_none());
+
+        // 2. DC active: MouseMove -> MouseWheel flushes move ahead of wheel on DC.
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.8, y: 0.1, offset_x: -2, offset_y: 5, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseWheel { delta_y: -1 });
+        let dc_mv: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc flushed move before wheel")).unwrap();
+        let dc_wh: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc wheel")).unwrap();
+        assert_eq!(dc_mv["action"], "move");
+        assert_eq!(dc_wh["action"], "wheel");
+        let _ = ws_rx.try_recv(); // drain wheel from ws
+
+        // 3. DC active: MouseMove -> KeyboardButton -> MouseMove must NOT flush move ahead of key.
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.1, y: 0.1, offset_x: 2, offset_y: 0, is_visible: false });
+        sender.send_fast(FastDeviceOp::KeyboardButton { code: 0x41, is_pressed: true });
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.2, y: 0.2, offset_x: 3, offset_y: 0, is_visible: false });
+
+        let dc_k1: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc key first")).unwrap();
+        let dc_m1: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc coalesced move after key")).unwrap();
+        assert!(dc_rx.try_recv().is_none());
+        assert_eq!(dc_k1["type"], "keyboard");
+        assert_eq!(dc_k1["action"], "button");
+        assert_eq!(dc_m1["action"], "move");
+        assert_eq!(dc_m1["offsetX"], 5, "moves before and after KeyboardButton should coalesce");
+        let _ = ws_rx.try_recv(); // drain key from ws
+
+        // 4. Fallback mode (dc_open == false): MouseMove -> MouseButton flushes move ahead on ws_tx.
+        sender.set_dc_open(false);
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.4, y: 0.5, offset_x: 6, offset_y: -1, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.5, y: 0.6, offset_x: 4, offset_y: 2, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseButton { is_pressed: true, btn: 2 });
+
+        let ws_mv: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws flushed move")).unwrap();
+        let ws_btn: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws button")).unwrap();
+        assert!(ws_rx.try_recv().is_none());
+        assert_eq!(ws_mv["action"], "move");
+        assert_eq!(ws_mv["offsetX"], 10);
+        assert_eq!(ws_mv["offsetY"], 1);
+        assert_eq!(ws_mv["from_udp"], false);
+        assert_eq!(ws_btn["action"], "button");
+        assert_eq!(ws_btn["btn"], 2);
+
+        // 5. Fallback mode (dc_open == false): MouseMove -> MouseWheel flushes move ahead on ws_tx.
+        sender.send_fast(FastDeviceOp::MouseMove { x: 0.7, y: 0.8, offset_x: -3, offset_y: 4, is_visible: true });
+        sender.send_fast(FastDeviceOp::MouseWheel { delta_y: 1 });
+        let ws_mv2: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws flushed move before wheel")).unwrap();
+        let ws_wh2: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws wheel")).unwrap();
+        assert!(ws_rx.try_recv().is_none());
+        assert_eq!(ws_mv2["action"], "move");
+        assert_eq!(ws_mv2["from_udp"], false);
+        assert_eq!(ws_wh2["action"], "wheel");
+        assert_eq!(ws_wh2["from_udp"], false);
+    }
+
+    #[test]
+    fn synthetic_keepalive_routes_to_active_transport_without_masking_idle() {
+        let sender = InputSender::new();
+        let mut ws_rx = sender.attach_ws_lane();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        assert!(!sender.recently_active(Duration::from_secs(60)));
+        sender.send_synthetic_op(FastDeviceOp::KeyboardButton { code: 0x7E, is_pressed: true });
+        sender.send_synthetic_op(FastDeviceOp::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            offset_x: 1,
+            offset_y: 0,
+            is_visible: true,
+        });
+        assert!(!sender.recently_active(Duration::from_secs(60)));
+
+        // WS gets only the synthetic KeyboardButton, DC gets both KeyboardButton and MouseMove.
+        let ws_key: Value = serde_json::from_str(&ws_rx.try_recv().expect("ws key")).unwrap();
+        assert_eq!(ws_key["type"], "keyboard");
+        assert_eq!(ws_key["from_udp"], false);
+        assert!(ws_rx.try_recv().is_none());
+
+        let dc_key: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc key")).unwrap();
+        let dc_mv: Value = serde_json::from_str(&dc_rx.try_recv().expect("dc move")).unwrap();
+        assert_eq!(dc_key["type"], "keyboard");
+        assert_eq!(dc_key["from_udp"], true);
+        assert_eq!(dc_mv["action"], "move");
+        assert_eq!(dc_mv["from_udp"], true);
+    }
+
+    #[test]
+    fn controller_axes_coalesce_independently_per_id_and_axis() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 0, value: 100 });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 1, value: -200 });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 2, axes: 0, value: 300 });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 0, value: 500 });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 2, value: 32767 });
+        sender.send_fast(FastDeviceOp::ControllerAxes { id: 1, axes: 1, value: -900 });
+
+        let mut received = Vec::new();
+        while let Some(m) = dc_rx.try_recv() {
+            let v: Value = serde_json::from_str(&m).unwrap();
+            received.push((
+                v["id"].as_u64().unwrap(),
+                v["axes"].as_u64().unwrap() as usize,
+                v["value"].as_i64().unwrap() as i32,
+            ));
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (1, 0, 500),
+                (1, 1, -900),
+                (2, 0, 300),
+                (1, 2, 32767),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_env_bool_handles_truthy_and_falsy_values() {
+        for v in ["1", "true", "TRUE", "yes", "On", " true "] {
+            assert!(parse_env_bool(v), "expected {v:?} to be true");
+        }
+        for v in ["", "0", "false", "no", "off", "random"] {
+            assert!(!parse_env_bool(v), "expected {v:?} to be false");
+        }
+    }
+
+    #[tokio::test]
+    async fn input_lane_receiver_wakes_immediately_and_closes_cleanly() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+
+        let sender_bg = sender.clone();
+        let producer = tokio::spawn(async move {
+            sender_bg.send_fast(FastDeviceOp::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                offset_x: 3,
+                offset_y: 4,
+                is_visible: false,
+            });
+            sender_bg.close_dc();
+        });
+
+        let msg = dc_rx.recv().await.expect("should receive motion message");
+        let v: Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["action"], "move");
+        assert_eq!(v["offsetX"], 3);
+        assert_eq!(v["offsetY"], 4);
+
+        producer.await.unwrap();
+        assert!(dc_rx.recv().await.is_none(), "receiver must return None after close_dc");
     }
 }

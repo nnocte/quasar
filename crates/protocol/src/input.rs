@@ -116,6 +116,18 @@ struct FastControllerAxes<'a> {
 }
 
 impl FastDeviceOp {
+    pub const fn is_continuous_motion(self) -> bool {
+        matches!(self, FastDeviceOp::MouseMove { .. } | FastDeviceOp::ControllerAxes { .. })
+    }
+
+    pub const fn is_discrete(self) -> bool {
+        !self.is_continuous_motion()
+    }
+
+    pub const fn requires_mouse_move_flush(self) -> bool {
+        matches!(self, FastDeviceOp::MouseButton { .. } | FastDeviceOp::MouseWheel { .. })
+    }
+
     pub fn encode_single(self, id_cmd: u64, from_udp: bool, time: Option<u64>) -> String {
         let mut buf = Vec::with_capacity(160);
         let res = match self {
@@ -473,5 +485,39 @@ mod tests {
         assert_eq!(mouse_wheel(120.0).value["deltaY"], 1);
         assert_eq!(mouse_wheel(0.0).value["deltaY"], 0);
         assert_eq!(mouse_wheel(-0.0).value["deltaY"], 0);
+    }
+
+    #[test]
+    fn fast_device_op_classification() {
+        let continuous = [
+            FastDeviceOp::MouseMove { x: 0.5, y: 0.5, offset_x: 1, offset_y: -1, is_visible: true },
+            FastDeviceOp::ControllerAxes { id: 1, axes: 0, value: 12000 },
+        ];
+        for op in continuous {
+            assert!(op.is_continuous_motion());
+            assert!(!op.is_discrete());
+            assert!(!op.requires_mouse_move_flush());
+        }
+
+        let discrete_flush = [
+            FastDeviceOp::MouseButton { is_pressed: true, btn: 0 },
+            FastDeviceOp::MouseWheel { delta_y: 1 },
+        ];
+        for op in discrete_flush {
+            assert!(!op.is_continuous_motion());
+            assert!(op.is_discrete());
+            assert!(op.requires_mouse_move_flush());
+        }
+
+        let discrete_no_flush = [
+            FastDeviceOp::KeyboardButton { code: 0x41, is_pressed: true },
+            FastDeviceOp::ControllerButton { id: 1, button: 0, value: 1.0 },
+            FastDeviceOp::ControllerPad { id: 1, hat: 2 },
+        ];
+        for op in discrete_no_flush {
+            assert!(!op.is_continuous_motion());
+            assert!(op.is_discrete());
+            assert!(!op.requires_mouse_move_flush());
+        }
     }
 }
