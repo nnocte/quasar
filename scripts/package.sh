@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-VERSION="${VERSION:-0.2.8}"
+VERSION="${VERSION:-0.2.9}"
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
     ARCH_LABEL="arm64"
@@ -38,6 +38,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    <key>NSApplicationUpdateCycleEnabled</key><false/>
     <key>NSMicrophoneUsageDescription</key><string>Quasar uses the microphone only when you enable it in Settings during a stream.</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
 </dict>

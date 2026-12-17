@@ -1,8 +1,12 @@
 use crate::ffi::*;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RELEASED_WIDTHS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -16,13 +20,13 @@ pub struct DecodedFrame {
 unsafe impl Send for DecodedFrame {}
 
 pub fn release_frame(frame: &DecodedFrame) {
+    #[cfg(test)]
+    TEST_RELEASED_WIDTHS.with(|w| w.borrow_mut().push(frame.width));
     release(frame.pixel_buffer.cast());
 }
 
 struct FrameSlotInner {
     latest: Option<DecodedFrame>,
-    vsync_queue: VecDeque<DecodedFrame>,
-    vsync_pushed: u32,
 }
 
 pub struct FrameSlot {
@@ -30,7 +34,6 @@ pub struct FrameSlot {
     condvar: Condvar,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     vsync_mode: AtomicBool,
-    vsync_late_latch: AtomicBool,
     occluded: AtomicBool,
     focused: AtomicBool,
     has_notify: AtomicBool,
@@ -47,15 +50,10 @@ pub struct FrameSlot {
 impl FrameSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(FrameSlotInner {
-                latest: None,
-                vsync_queue: VecDeque::with_capacity(2),
-                vsync_pushed: 0,
-            }),
+            inner: Mutex::new(FrameSlotInner { latest: None }),
             condvar: Condvar::new(),
             notify: Mutex::new(None),
             vsync_mode: AtomicBool::new(false),
-            vsync_late_latch: AtomicBool::new(false),
             occluded: AtomicBool::new(false),
             focused: AtomicBool::new(true),
             has_notify: AtomicBool::new(false),
@@ -94,39 +92,16 @@ impl FrameSlot {
     }
 
     pub fn set_vsync_mode(&self, enabled: bool) {
-        let mut stale: Vec<DecodedFrame> = Vec::new();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap();
             self.vsync_mode.store(enabled, Ordering::Release);
-            if !enabled {
-                self.vsync_late_latch.store(false, Ordering::Relaxed);
-            }
             if enabled {
-                if let Some(frame) = inner.latest.take() {
-                    self.has_pending.store(false, Ordering::Release);
-                    if inner.vsync_queue.len() >= 2 {
-                        if let Some(old) = inner.vsync_queue.pop_front() {
-                            stale.push(old);
-                        }
-                    }
-                    inner.vsync_queue.push_back(frame);
-                }
-            } else if let Some(newest) = inner.vsync_queue.pop_back() {
-                stale.extend(inner.vsync_queue.drain(..));
-                if let Some(old) = inner.latest.replace(newest) {
-                    stale.push(old);
-                }
-                self.has_pending.store(true, Ordering::SeqCst);
+                self.has_pending.store(false, Ordering::Release);
+            } else {
+                self.has_pending.store(inner.latest.is_some(), Ordering::SeqCst);
             }
-        }
-        for old in stale {
-            release_frame(&old);
         }
         self.condvar.notify_all();
-    }
-
-    pub fn set_vsync_late_latch(&self, enabled: bool) {
-        self.vsync_late_latch.store(enabled, Ordering::Relaxed);
     }
 
     pub fn wake_vsync(&self) {
@@ -142,35 +117,17 @@ impl FrameSlot {
         self.consecutive_errors.store(0, Ordering::Relaxed);
         let occluded = self.occluded.load(Ordering::Acquire);
         if self.vsync_mode.load(Ordering::Acquire) {
-            let late_latch = self.vsync_late_latch.load(Ordering::Relaxed);
-            let mut stale_a: Option<DecodedFrame> = None;
-            let mut stale_b: Option<DecodedFrame> = None;
-            {
+            let replaced = {
                 let mut inner = self.inner.lock().unwrap();
-                if occluded {
-                    // WHY: keep only the newest decoded buffer while off-screen so VT pool stays healthy and resume is instant.
-                    stale_a = inner.vsync_queue.pop_front();
-                    stale_b = inner.vsync_queue.pop_front();
-                    inner.vsync_queue.push_back(frame);
-                    inner.vsync_pushed = 0;
-                } else {
-                    inner.vsync_pushed = inner.vsync_pushed.saturating_add(1);
-                    if inner.vsync_queue.len() >= 2 {
-                        stale_a = inner.vsync_queue.pop_front();
-                    }
-                    inner.vsync_queue.push_back(frame);
-                }
-            }
-            if let Some(old) = stale_a {
+                inner.latest.replace(frame)
+            };
+            if let Some(old) = replaced {
                 release_frame(&old);
-                if !occluded && !late_latch && self.focused.load(Ordering::Relaxed) {
+                if !occluded && self.focused.load(Ordering::Relaxed) {
                     self.dropped_stale.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if let Some(old) = stale_b {
-                release_frame(&old);
-            }
-            if !occluded && !late_latch {
+            if !occluded {
                 self.condvar.notify_one();
             }
             return;
@@ -240,80 +197,24 @@ impl FrameSlot {
         }
     }
 
-        pub fn take_for_vsync(
-        &self,
-        deadline: Instant,
-        late_latch: bool,
-        trim_min_age: Option<Duration>,
-        stop: &AtomicBool,
-    ) -> (Option<DecodedFrame>, u32, usize) {
-        let mut to_release: Vec<DecodedFrame> = Vec::new();
-        let result = {
-            let mut guard = self.inner.lock().unwrap();
-            if late_latch {
-                while !stop.load(Ordering::Acquire) {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let (g, _) = self
-                        .condvar
-                        .wait_timeout(guard, deadline.saturating_duration_since(now))
-                        .unwrap();
-                    guard = g;
-                }
-                if stop.load(Ordering::Acquire) {
-                    (None, 0, 0)
-                } else {
-                    let pushed = std::mem::take(&mut guard.vsync_pushed);
-                    let newest = guard.vsync_queue.pop_back();
-                    to_release.extend(guard.vsync_queue.drain(..));
-                    (newest, pushed, 0)
-                }
-            } else {
-                while guard.vsync_queue.is_empty() && !stop.load(Ordering::Acquire) {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let (g, _) = self
-                        .condvar
-                        .wait_timeout(guard, deadline.saturating_duration_since(now))
-                        .unwrap();
-                    guard = g;
-                }
-                if stop.load(Ordering::Acquire) || guard.vsync_queue.is_empty() {
-                    let pushed = std::mem::take(&mut guard.vsync_pushed);
-                    (None, pushed, 0)
-                } else {
-                    let pushed = std::mem::take(&mut guard.vsync_pushed);
-                    let should_trim = guard.vsync_queue.len() >= 2
-                        && trim_min_age
-                            .and_then(|min_age| guard.vsync_queue.back().map(|f| f.decoded_at.elapsed() >= min_age))
-                            .unwrap_or(false);
-                    let chosen = if should_trim {
-                        let newest = guard.vsync_queue.pop_back();
-                        to_release.extend(guard.vsync_queue.drain(..));
-                        newest
-                    } else {
-                        guard.vsync_queue.pop_front()
-                    };
-                    let remaining = guard.vsync_queue.len();
-                    (chosen, pushed, remaining)
-                }
+    pub fn take_for_vsync(&self, deadline: Instant, stop: &AtomicBool) -> Option<DecodedFrame> {
+        let mut guard = self.inner.lock().unwrap();
+        while guard.latest.is_none() && !stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
             }
-        };
-        if !to_release.is_empty() {
-            let count = to_release.len() as u64;
-            for old in to_release {
-                release_frame(&old);
-            }
-            // WHY: high-rate late-latching (e.g. 120 FPS on 60 Hz) intentionally picks the newest frame rather than dropping.
-            if !late_latch && !self.occluded.load(Ordering::Acquire) && self.focused.load(Ordering::Relaxed) {
-                self.dropped_stale.fetch_add(count, Ordering::Relaxed);
-            }
+            let (g, _) = self
+                .condvar
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = g;
         }
-        result
+        if stop.load(Ordering::Acquire) {
+            None
+        } else {
+            guard.latest.take()
+        }
     }
 }
 
@@ -321,9 +222,6 @@ impl Drop for FrameSlot {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(f) = inner.latest.take() {
-                release_frame(&f);
-            }
-            for f in inner.vsync_queue.drain(..) {
                 release_frame(&f);
             }
         }
@@ -335,6 +233,26 @@ pub enum CodecKind {
     H264,
     Hevc,
     Av1,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VtPropertyStatuses {
+    pub real_time: OSStatus,
+    pub output_pool_min_buffers: OSStatus,
+}
+
+impl VtPropertyStatuses {
+    pub fn warnings(&self) -> impl Iterator<Item = (&'static str, OSStatus)> {
+        [
+            ("kVTDecompressionPropertyKey_RealTime", self.real_time),
+            (
+                "kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount",
+                self.output_pool_min_buffers,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, status)| *status != OK)
+    }
 }
 
 #[derive(Debug)]
@@ -433,6 +351,7 @@ mod imp {
         pub slot: Arc<FrameSlot>,
         pub codec: CodecKind,
         frame_counter: i64,
+        property_statuses: VtPropertyStatuses,
         _callback_record: Box<VTDecompressionOutputCallbackStruct>,
     }
 
@@ -440,41 +359,35 @@ mod imp {
 
     fn pixel_buffer_attributes() -> CFDictionaryRef {
         unsafe {
-            let fmt_key = cf_string("PixelFormatType");
             let f0 = cf_number_u32(PIXEL_FORMAT_NV12_VIDEO);
             let f1 = cf_number_u32(PIXEL_FORMAT_NV12_FULL);
             let f2 = cf_number_u32(PIXEL_FORMAT_P010_VIDEO);
             let f3 = cf_number_u32(PIXEL_FORMAT_P010_FULL);
             let fmt_arr = make_array(&[f0, f1, f2, f3]);
-            let iosurf_key = cf_string("IOSurfaceProperties");
             let iosurf_val = empty_dict();
-            let metal_key = cf_string("MetalCompatibility");
             let pairs: [(CFStringRef, CFTypeRef); 3] = [
-                (fmt_key, fmt_arr),
-                (iosurf_key, iosurf_val),
-                (metal_key, kCFBooleanTrue),
+                (kCVPixelBufferPixelFormatTypeKey, fmt_arr),
+                (kCVPixelBufferIOSurfacePropertiesKey, iosurf_val),
+                (kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue),
             ];
             let dict = make_dict(&pairs);
-            release(fmt_key);
             release(f0);
             release(f1);
             release(f2);
             release(f3);
             release(fmt_arr);
-            release(iosurf_key);
             release(iosurf_val);
-            release(metal_key);
             dict
         }
     }
 
     fn decoder_specification() -> CFDictionaryRef {
         unsafe {
-            let hw_key = cf_string("EnableHardwareAcceleratedVideoDecoder");
-            let pairs: [(CFStringRef, CFTypeRef); 1] = [(hw_key, kCFBooleanTrue)];
-            let dict = make_dict(&pairs);
-            release(hw_key);
-            dict
+            let pairs: [(CFStringRef, CFTypeRef); 1] = [(
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                kCFBooleanTrue,
+            )];
+            make_dict(&pairs)
         }
     }
 
@@ -609,17 +522,21 @@ mod imp {
                 release(format_desc.cast());
                 return Err(VtError::SessionCreate(status));
             }
-            unsafe {
-                let _ = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            let property_statuses = unsafe {
+                let real_time = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
                 // WHY: pre-size output IOSurface pool to cover Metal retention + FrameSlot + in-flight decode at 120 FPS.
                 let min_pool = cf_number_i32(6);
-                let _ = VTSessionSetProperty(
+                let output_pool_min_buffers = VTSessionSetProperty(
                     session,
                     kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
                     min_pool,
                 );
                 release(min_pool);
-            }
+                VtPropertyStatuses {
+                    real_time,
+                    output_pool_min_buffers,
+                }
+            };
             Ok(Self {
                 session,
                 format_desc,
@@ -627,8 +544,13 @@ mod imp {
                 slot,
                 codec,
                 frame_counter: 0,
+                property_statuses,
                 _callback_record: callback_struct,
             })
+        }
+
+        pub fn property_statuses(&self) -> VtPropertyStatuses {
+            self.property_statuses
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
@@ -649,10 +571,11 @@ mod imp {
                 let sample = make_sample_buffer(sample_data, self.format_desc, pts_90k)?;
                 let mut info_flags: u32 = 0;
                 let status = unsafe {
+                    // WHY: vt-decode already runs on a dedicated thread; synchronous decode avoids hidden internal VT queuing.
                     VTDecompressionSessionDecodeFrame(
                         self.session,
                         sample,
-                        VT_DECODE_ASYNC,
+                        0,
                         ptr::null_mut(),
                         &mut info_flags,
                     )
@@ -676,6 +599,8 @@ mod imp {
     impl Drop for VtDecoder {
         fn drop(&mut self) {
             unsafe {
+                // WHY: drain pending callbacks before invalidating so CallbackContext cannot be freed mid-callback.
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
             }
             release(self.session.cast());
@@ -777,6 +702,10 @@ mod imp {
         }
 
         pub fn wait_for_pending(&mut self) {}
+
+        pub fn property_statuses(&self) -> VtPropertyStatuses {
+            VtPropertyStatuses::default()
+        }
     }
 }
 
@@ -821,43 +750,83 @@ mod tests {
     }
 
     #[test]
-    fn vsync_slot_preserves_two_frame_fifo_and_trims_when_requested() {
+    fn vsync_slot_replaces_unconsumed_frame_and_returns_newest() {
+        TEST_RELEASED_WIDTHS.with(|w| w.borrow_mut().clear());
         let slot = FrameSlot::new();
         slot.set_vsync_mode(true);
         let stop = AtomicBool::new(false);
-        let old_ts = Instant::now() - Duration::from_millis(20);
-        let new_ts = Instant::now() - Duration::from_millis(8);
+
         slot.store_frame(DecodedFrame {
             pixel_buffer: ptr::null_mut(),
             width: 1280,
             height: 720,
             pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: old_ts,
+            decoded_at: Instant::now() - Duration::from_millis(16),
         });
         slot.store_frame(DecodedFrame {
             pixel_buffer: ptr::null_mut(),
             width: 1920,
             height: 1080,
             pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: new_ts,
+            decoded_at: Instant::now(),
         });
-        let (f1, pushed1, rem1) = slot.take_for_vsync(Instant::now(), false, None, &stop);
-        assert_eq!(f1.expect("first fifo frame").width, 1280);
-        assert_eq!(pushed1, 2);
-        assert_eq!(rem1, 1);
-        assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 0);
 
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 2560,
-            height: 1440,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now() - Duration::from_millis(6),
-        });
-        let (f2, _, rem2) = slot.take_for_vsync(Instant::now(), false, Some(Duration::from_millis(4)), &stop);
-        assert_eq!(f2.expect("trimmed newest frame").width, 2560);
-        assert_eq!(rem2, 0);
+        let released = TEST_RELEASED_WIDTHS.with(|w| w.borrow().clone());
+        assert_eq!(released, vec![1280], "superseded frame must be released immediately");
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 1);
+
+        let t0 = Instant::now();
+        let newest = slot
+            .take_for_vsync(Instant::now() + Duration::from_millis(200), &stop)
+            .expect("newest frame");
+        assert_eq!(newest.width, 1920);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "take_for_vsync must return immediately when a frame is already present"
+        );
+        assert!(
+            slot.take_for_vsync(Instant::now(), &stop).is_none(),
+            "single-slot VSync storage must be empty after taking the latest frame"
+        );
+    }
+
+    #[test]
+    fn vsync_slot_waits_only_when_empty_and_respects_stop() {
+        let slot = FrameSlot::new();
+        slot.set_vsync_mode(true);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let slot_tx = slot.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            slot_tx.store_frame(DecodedFrame {
+                pixel_buffer: ptr::null_mut(),
+                width: 2560,
+                height: 1440,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: Instant::now(),
+            });
+        });
+        let frame = slot
+            .take_for_vsync(Instant::now() + Duration::from_millis(200), &stop)
+            .expect("frame arriving before deadline");
+        assert_eq!(frame.width, 2560);
+        handle.join().unwrap();
+
+        let slot_wake = slot.clone();
+        let stop_wake = stop.clone();
+        let wake_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            stop_wake.store(true, Ordering::Release);
+            slot_wake.wake_vsync();
+        });
+        let t0 = Instant::now();
+        assert!(
+            slot.take_for_vsync(Instant::now() + Duration::from_millis(500), &stop)
+                .is_none()
+        );
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        wake_handle.join().unwrap();
     }
 
     #[test]
@@ -879,5 +848,62 @@ mod tests {
         slot.set_occluded(false);
         let latest = slot.take_latest_if_visible().expect("newest frame on resume");
         assert_eq!(latest.width, 2560);
+    }
+
+    #[test]
+    fn property_statuses_report_only_non_zero_errors() {
+        let ok = VtPropertyStatuses::default();
+        assert_eq!(ok.warnings().count(), 0);
+
+        let rt_err = VtPropertyStatuses {
+            real_time: -12900,
+            output_pool_min_buffers: OK,
+        };
+        let rt_warnings: Vec<_> = rt_err.warnings().collect();
+        assert_eq!(rt_warnings, vec![("kVTDecompressionPropertyKey_RealTime", -12900)]);
+
+        let both_err = VtPropertyStatuses {
+            real_time: -12900,
+            output_pool_min_buffers: -12901,
+        };
+        let both_warnings: Vec<_> = both_err.warnings().collect();
+        assert_eq!(
+            both_warnings,
+            vec![
+                ("kVTDecompressionPropertyKey_RealTime", -12900),
+                ("kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount", -12901),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rapid_drop_and_recreate_under_active_decode() {
+        // Minimal H.264 Baseline 16x16 SPS, PPS, and 1-macroblock I_PCM IDR slice (AVCC length-prefixed).
+        const SPS: &[u8] = &[0x67, 0x42, 0x80, 0x0a, 0xda, 0x71];
+        const PPS: &[u8] = &[0x68, 0xce, 0x38, 0x80];
+
+        let mut idr_avcc = Vec::with_capacity(4 + 390);
+        idr_avcc.extend_from_slice(&390u32.to_be_bytes());
+        idr_avcc.extend_from_slice(&[0x65, 0x88, 0x84, 0x86, 0x80]);
+        idr_avcc.resize(idr_avcc.len() + 384, 0x80);
+        idr_avcc.push(0x80);
+
+        for i in 0..50 {
+            let slot = FrameSlot::new();
+            let mut decoder = VtDecoder::new_h264(SPS, PPS, slot.clone()).expect("create H.264 VT session");
+            assert_eq!(decoder.dimensions(), (16, 16));
+            decoder.decode(&idr_avcc).expect("decode minimal IDR");
+            decoder.decode(&idr_avcc).expect("decode second IDR");
+            // Drop immediately without calling wait_for_pending() to stress Drop teardown ordering.
+            drop(decoder);
+            assert!(
+                slot.decoded.load(Ordering::Relaxed) >= 1,
+                "iteration {i}: expected at least one decoded frame"
+            );
+            if let Some(frame) = slot.take_latest() {
+                release_frame(&frame);
+            }
+        }
     }
 }

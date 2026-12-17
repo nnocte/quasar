@@ -1,4 +1,144 @@
 use crate::vt_decoder::{release_frame, DecodedFrame};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const VSYNC_PHASE_THRESHOLD_FACTOR: f64 = 0.40;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct PhaseMonitor {
+    excess_depth: AtomicU32,
+    locked_ok: AtomicBool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl PhaseMonitor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            excess_depth: AtomicU32::new(0),
+            locked_ok: AtomicBool::new(false),
+        })
+    }
+
+    fn record(&self, lag_s: f64, threshold_s: f64) {
+        if lag_s > threshold_s {
+            self.excess_depth.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.excess_depth.store(0, Ordering::Relaxed);
+            self.locked_ok.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhaseStep {
+    SkipTick,
+    Present {
+        #[allow(dead_code)]
+        anchor_early: bool,
+        probe: bool,
+    },
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct PhaseController {
+    monitor: Arc<PhaseMonitor>,
+    cooldown: u32,
+    attempts: u32,
+    probe_countdown: u32,
+    steady: bool,
+    anchor_early_ticks: u32,
+    was_occluded: bool,
+    last_drawable_size: (u64, u64),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl PhaseController {
+    fn new() -> Self {
+        Self {
+            monitor: PhaseMonitor::new(),
+            cooldown: 20,
+            attempts: 0,
+            probe_countdown: 0,
+            steady: false,
+            anchor_early_ticks: 3,
+            was_occluded: false,
+            last_drawable_size: (0, 0),
+        }
+    }
+
+    fn rearm(&mut self, cooldown: u32) {
+        self.attempts = 0;
+        self.cooldown = cooldown;
+        self.steady = false;
+        self.probe_countdown = 0;
+        self.monitor.excess_depth.store(0, Ordering::Relaxed);
+        self.monitor.locked_ok.store(false, Ordering::Relaxed);
+        self.anchor_early_ticks = 3;
+    }
+
+    fn step(&mut self, cur_ds: (u64, u64)) -> PhaseStep {
+        if self.was_occluded {
+            self.was_occluded = false;
+            self.rearm(15);
+        }
+        if self.last_drawable_size != (0, 0) && cur_ds != self.last_drawable_size {
+            self.rearm(15);
+        }
+        self.last_drawable_size = cur_ds;
+
+        if self.monitor.locked_ok.swap(false, Ordering::Relaxed) {
+            self.attempts = 0;
+            self.steady = true;
+        }
+        let excess = self.monitor.excess_depth.load(Ordering::Relaxed);
+        if excess > 0 {
+            self.steady = false;
+            self.probe_countdown = 0;
+        }
+
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            if self.cooldown == 0 {
+                self.monitor.excess_depth.store(0, Ordering::Relaxed);
+                self.probe_countdown = 0;
+            }
+        } else if excess >= 2 && self.attempts < 3 {
+            // WHY: draining 1 queued drawable and anchoring the next tick early snaps CAMetalLayer from 2-frame-ahead (+1 VSync) back to 1-frame-ahead scanout (~16.7 ms lower latency at 60 Hz).
+            self.monitor.excess_depth.store(0, Ordering::Relaxed);
+            self.cooldown = 45;
+            self.attempts += 1;
+            self.steady = false;
+            self.probe_countdown = 0;
+            self.anchor_early_ticks = 1;
+            return PhaseStep::SkipTick;
+        }
+
+        let probe = if self.cooldown > 0 {
+            false
+        } else if !self.steady && self.attempts < 3 {
+            true
+        } else if self.probe_countdown == 0 {
+            self.probe_countdown = 15;
+            true
+        } else {
+            self.probe_countdown -= 1;
+            false
+        };
+
+        PhaseStep::Present {
+            anchor_early: self.anchor_early_ticks > 0,
+            probe,
+        }
+    }
+
+    fn note_presented(&mut self) {
+        if self.anchor_early_ticks > 0 {
+            self.anchor_early_ticks -= 1;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ColorAdjust {
@@ -331,6 +471,48 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         Some(HudAtlas { texture, advance_px })
     }
 
+    struct OwnedCvTexture(CVMetalTextureRef);
+
+    // SAFETY: CVMetalTextureRef is a CoreFoundation object whose CFRelease is thread-safe.
+    unsafe impl Send for OwnedCvTexture {}
+
+    impl OwnedCvTexture {
+        fn into_raw(self) -> CVMetalTextureRef {
+            let this = std::mem::ManuallyDrop::new(self);
+            this.0
+        }
+    }
+
+    impl Drop for OwnedCvTexture {
+        fn drop(&mut self) {
+            release(self.0.cast());
+        }
+    }
+
+    struct CvTextureRelease([AtomicPtr<c_void>; 2]);
+
+    impl CvTextureRelease {
+        fn new(textures: [OwnedCvTexture; 2]) -> Self {
+            let [y, uv] = textures;
+            Self([AtomicPtr::new(y.into_raw()), AtomicPtr::new(uv.into_raw())])
+        }
+
+        fn release_now(&self) {
+            for slot in &self.0 {
+                let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+                if !ptr.is_null() {
+                    release(ptr.cast());
+                }
+            }
+        }
+    }
+
+    impl Drop for CvTextureRelease {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+
     pub struct MetalRenderer {
         device: Device,
         queue: CommandQueue,
@@ -345,7 +527,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         render_pass: RenderPassDescriptor,
         cache: CVMetalTextureCacheRef,
         pub layer: MetalLayer,
-        retained_cv_textures: VecDeque<CVMetalTextureRef>,
         upload_ring: VecDeque<Texture>,
         textures_since_flush: u64,
         pub zero_copy_textures: u64,
@@ -444,7 +625,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(3);
+            layer.set_maximum_drawable_count(if vsync { 3 } else { 2 });
 
             Ok(Self {
                 device,
@@ -460,7 +641,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 render_pass,
                 cache,
                 layer,
-                retained_cv_textures: VecDeque::with_capacity(12),
                 upload_ring: VecDeque::with_capacity(12),
                 textures_since_flush: 0,
                 zero_copy_textures: 0,
@@ -507,6 +687,21 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             self.layer.as_ptr().cast::<c_void>()
         }
 
+        #[cfg(test)]
+        pub(super) fn maximum_drawable_count(&self) -> u64 {
+            self.layer.maximum_drawable_count()
+        }
+
+        #[cfg(test)]
+        pub(super) fn display_sync_enabled(&self) -> bool {
+            self.layer.display_sync_enabled()
+        }
+
+        pub(super) fn apply_drawable_size(&self, width: u32, height: u32) {
+            let layer_ref: &CAMetalLayer = unsafe { &*(self.layer_ptr().cast::<CAMetalLayer>()) };
+            layer_ref.setDrawableSize(NSSize::new(width.max(1) as f64, height.max(1) as f64));
+        }
+
         fn uniforms_for(
             src_w: u32,
             src_h: u32,
@@ -538,7 +733,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             )
         }
 
-        fn cv_texture(&mut self, pb: CVPixelBufferRef, format: u64, plane: usize, w: u32, h: u32) -> RendererResult<*const TextureRef> {
+        fn cv_texture(
+            &mut self,
+            pb: CVPixelBufferRef,
+            format: u64,
+            plane: usize,
+            w: u32,
+            h: u32,
+        ) -> RendererResult<(OwnedCvTexture, *const TextureRef)> {
             if self.cache.is_null() {
                 return Err("no CVMetalTextureCache".to_string());
             }
@@ -559,25 +761,20 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if status != 0 || tex.is_null() {
                 return Err(format!("CVMetalTextureCacheCreateTextureFromImage failed ({status})"));
             }
-            self.zero_copy_textures += 1;
-            self.retained_cv_textures.push_back(tex);
-            self.textures_since_flush += 1;
+            let owned = OwnedCvTexture(tex);
             unsafe {
-                let mtl = CVMetalTextureGetTexture(tex);
+                let mtl = CVMetalTextureGetTexture(owned.0);
                 if mtl.is_null() {
                     return Err("CVMetalTextureGetTexture returned null".to_string());
                 }
-                Ok(TextureRef::from_ptr(mtl.cast()))
+                self.zero_copy_textures += 1;
+                self.textures_since_flush += 1;
+                Ok((owned, TextureRef::from_ptr(mtl.cast())))
             }
         }
 
         // WHY: run cache cleanup after commit so GPU work starts immediately.
         fn post_commit_maintenance(&mut self) {
-            while self.retained_cv_textures.len() > 6 {
-                if let Some(old) = self.retained_cv_textures.pop_front() {
-                    release(old.cast());
-                }
-            }
             if !self.cache.is_null() && self.textures_since_flush >= CACHE_FLUSH_EVERY {
                 self.textures_since_flush = 0;
                 unsafe {
@@ -615,6 +812,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             present_drawable: Option<&MetalDrawableRef>,
             y_tex: &TextureRef,
             uv_tex: &TextureRef,
+            cv_textures: Option<[OwnedCvTexture; 2]>,
             src_w: u32,
             src_h: u32,
             dst_w: u32,
@@ -638,7 +836,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 MTLLoadAction::Clear
             });
 
-            let command = self.queue.new_command_buffer_with_unretained_references();
+            let command = self.queue.new_command_buffer();
             let encoder = command.new_render_command_encoder(&self.render_pass);
             // WHY: clear texture immediately so the reusable descriptor never retains a drawable.
             attachment.set_texture(None);
@@ -710,6 +908,16 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if let Some(drawable) = present_drawable {
                 command.present_drawable(drawable);
             }
+            if let Some(cv_textures) = cv_textures {
+                let release_guard = CvTextureRelease::new(cv_textures);
+                let handler = block2::RcBlock::new(move |_cb: *mut AnyObject| {
+                    release_guard.release_now();
+                });
+                unsafe {
+                    let cb_obj = command.as_ptr() as *mut AnyObject;
+                    let _: () = msg_send![cb_obj, addCompletedHandler: &*handler];
+                }
+            }
             command.commit();
             self.last_present_ns = start.elapsed().as_secs_f64() * 1e9;
             self.post_commit_maintenance();
@@ -762,10 +970,23 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 Ok((y, self.cv_texture(frame.pixel_buffer, uv_format, 1, src_w / 2, src_h / 2)?))
             });
             match textures {
-                Ok((y_tex_ptr, uv_ptr)) => {
+                Ok(((y_cv, y_tex_ptr), (uv_cv, uv_ptr))) => {
                     let y_tex = unsafe { &*y_tex_ptr };
                     let uv_tex = unsafe { &*uv_ptr };
-                    self.encode(target, Some(drawable), y_tex, uv_tex, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    self.encode(
+                        target,
+                        Some(drawable),
+                        y_tex,
+                        uv_tex,
+                        Some([y_cv, uv_cv]),
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        adjust,
+                        full_range,
+                        is_p010,
+                    );
                     Ok(())
                 }
                 Err(_) => {
@@ -786,7 +1007,20 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                         let n = self.upload_ring.len();
                         (self.upload_ring[n - 2].clone(), self.upload_ring[n - 1].clone())
                     };
-                    self.encode(target, Some(drawable), &y_owned, &uv_owned, src_w, src_h, dst_w, dst_h, adjust, full_range, is_p010);
+                    self.encode(
+                        target,
+                        Some(drawable),
+                        &y_owned,
+                        &uv_owned,
+                        None,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        adjust,
+                        full_range,
+                        is_p010,
+                    );
                     Ok(())
                 }
             }
@@ -809,14 +1043,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 } else {
                     (MTL_R8_UNORM, MTL_RG8_UNORM)
                 };
-                let y_tex = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
-                let uv_tex = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
-                let (y_ptr, uv_ptr): (*const TextureRef, *const TextureRef) = (y_tex, uv_tex);
+                let (y_cv, y_ptr) = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
+                let (uv_cv, uv_ptr) = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
                 self.encode(
                     &target,
                     None,
                     unsafe { &*y_ptr },
                     unsafe { &*uv_ptr },
+                    Some([y_cv, uv_cv]),
                     frame.width,
                     frame.height,
                     width,
@@ -898,13 +1132,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     impl Drop for MetalRenderer {
         fn drop(&mut self) {
-            // WHY: drain in-flight unretained command buffers before freeing textures and cache.
+            // WHY: drain in-flight command buffers so completion handlers release all CVMetalTextureRefs before freeing the cache.
             let fence = self.queue.new_command_buffer();
             fence.commit();
             fence.wait_until_completed();
-            for tex in self.retained_cv_textures.drain(..) {
-                release(tex.cast());
-            }
             release(self.cache.cast());
         }
     }
@@ -917,13 +1148,13 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
     use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
-    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSSize};
     use objc2_quartz_core::{
         CADisplayLink, CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
         CAMetalLayer,
     };
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -936,6 +1167,9 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         stream_dims: AtomicU64,
         present_ms_bits: AtomicU64,
         present_logged: AtomicBool,
+        layer_lock: Mutex<()>,
+        pause_requested: AtomicBool,
+        pending_drawable_size: AtomicU64,
     }
 
     impl VsyncShared {
@@ -949,133 +1183,38 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 stream_dims: AtomicU64::new(0),
                 present_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
                 present_logged: AtomicBool::new(false),
-            }
-        }
-    }
-
-    pub(super) struct PhaseMonitor {
-        excess_depth: AtomicU32,
-        locked_ok: AtomicBool,
-    }
-
-    impl PhaseMonitor {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                excess_depth: AtomicU32::new(0),
-                locked_ok: AtomicBool::new(false),
-            })
-        }
-
-        pub(super) fn record(&self, lag_s: f64, threshold_s: f64) {
-            if lag_s > threshold_s {
-                self.excess_depth.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.excess_depth.store(0, Ordering::Relaxed);
-                self.locked_ok.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum PhaseStep {
-        SkipTick,
-        Present { anchor_early: bool, probe: bool },
-    }
-
-    pub(super) struct PhaseController {
-        pub(super) monitor: Arc<PhaseMonitor>,
-        cooldown: u32,
-        attempts: u32,
-        probe_countdown: u32,
-        steady: bool,
-        anchor_early_ticks: u32,
-        pub(super) was_occluded: bool,
-        last_drawable_size: (u64, u64),
-    }
-
-    impl PhaseController {
-        pub(super) fn new() -> Self {
-            Self {
-                monitor: PhaseMonitor::new(),
-                cooldown: 20,
-                attempts: 0,
-                probe_countdown: 0,
-                steady: false,
-                anchor_early_ticks: 3,
-                was_occluded: false,
-                last_drawable_size: (0, 0),
+                layer_lock: Mutex::new(()),
+                pause_requested: AtomicBool::new(false),
+                pending_drawable_size: AtomicU64::new(0),
             }
         }
 
-        fn rearm(&mut self, cooldown: u32) {
-            self.attempts = 0;
-            self.cooldown = cooldown;
-            self.steady = false;
-            self.probe_countdown = 0;
-            self.monitor.excess_depth.store(0, Ordering::Relaxed);
-            self.monitor.locked_ok.store(false, Ordering::Relaxed);
-            self.anchor_early_ticks = 3;
+        fn set_drawable_size(&self, width: u32, height: u32) {
+            let packed = ((width.max(1) as u64) << 32) | (height.max(1) as u64);
+            self.pending_drawable_size.store(packed, Ordering::Release);
         }
 
-        pub(super) fn step(&mut self, cur_ds: (u64, u64)) -> PhaseStep {
-            if self.was_occluded {
-                self.was_occluded = false;
-                self.rearm(15);
-            }
-            if self.last_drawable_size != (0, 0) && cur_ds != self.last_drawable_size {
-                self.rearm(15);
-            }
-            self.last_drawable_size = cur_ds;
+        fn take_pending_drawable_size(&self) -> Option<(u32, u32)> {
+            let packed = self.pending_drawable_size.swap(0, Ordering::AcqRel);
+            let w = (packed >> 32) as u32;
+            let h = (packed & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        }
 
-            if self.monitor.locked_ok.swap(false, Ordering::Relaxed) {
-                self.attempts = 0;
-                self.steady = true;
-            }
-            let excess = self.monitor.excess_depth.load(Ordering::Relaxed);
-            if excess > 0 {
-                self.steady = false;
-                self.probe_countdown = 0;
-            }
-
-            if self.cooldown > 0 {
-                self.cooldown -= 1;
-                if self.cooldown == 0 {
-                    self.monitor.excess_depth.store(0, Ordering::Relaxed);
-                    self.probe_countdown = 0;
+        fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            struct PauseReset<'a>(&'a AtomicBool);
+            impl Drop for PauseReset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
                 }
-            } else if excess >= 2 && self.attempts < 3 {
-                // WHY: draining 1 queued drawable and anchoring the next tick early snaps CAMetalLayer from 2-frame-ahead (+1 VSync) back to 1-frame-ahead scanout (~16.7 ms lower latency at 60 Hz).
-                self.monitor.excess_depth.store(0, Ordering::Relaxed);
-                self.cooldown = 45;
-                self.attempts += 1;
-                self.steady = false;
-                self.probe_countdown = 0;
-                self.anchor_early_ticks = 1;
-                return PhaseStep::SkipTick;
             }
-
-            let probe = if self.cooldown > 0 {
-                false
-            } else if !self.steady && self.attempts < 3 {
-                true
-            } else if self.probe_countdown == 0 {
-                self.probe_countdown = 15;
-                true
-            } else {
-                self.probe_countdown -= 1;
-                false
-            };
-
-            PhaseStep::Present {
-                anchor_early: self.anchor_early_ticks > 0,
-                probe,
-            }
-        }
-
-        pub(super) fn note_presented(&mut self) {
-            if self.anchor_early_ticks > 0 {
-                self.anchor_early_ticks -= 1;
-            }
+            self.pause_requested.store(true, Ordering::Release);
+            let reset = PauseReset(&self.pause_requested);
+            let guard = self.layer_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let result = f();
+            drop(reset);
+            drop(guard);
+            result
         }
     }
 
@@ -1089,9 +1228,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         applied_hz_gen: u64,
         prev_target_ts: f64,
         refresh_interval_s: f64,
-        ema_pushed: f64,
-        high_rate_mode: bool,
-        consecutive_depth2: u32,
         present_ms_ema: Option<f64>,
         present_error_logged: bool,
         phase: PhaseController,
@@ -1109,7 +1245,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
         }
 
-        fn next_frame_for_vblank(&mut self, now_ca: f64, target_ts: f64, anchor_early: bool) -> Option<DecodedFrame> {
+        fn next_frame_for_vblank(&mut self, now_ca: f64, target_ts: f64) -> Option<DecodedFrame> {
             if self.prev_target_ts > 0.0 {
                 let dt = target_ts - self.prev_target_ts;
                 if (0.002..=0.034).contains(&dt) {
@@ -1123,33 +1259,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 .min(self.refresh_interval_s * 0.42);
             let wait_s = (target_ts - margin - now_ca).max(0.0);
             let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
-            let late_latch = self.high_rate_mode && !anchor_early;
-            let trim_min_age = if self.consecutive_depth2 >= 4 {
-                Some(Duration::from_millis(3))
-            } else {
-                None
-            };
-
-            let (frame, pushed, remaining) = self
-                .slot
-                .take_for_vsync(deadline, late_latch, trim_min_age, &self.stop);
-
-            if frame.is_some() || pushed > 0 {
-                self.ema_pushed = self.ema_pushed * 0.94 + (pushed as f64) * 0.06;
-                if !self.high_rate_mode && self.ema_pushed > 1.30 {
-                    self.high_rate_mode = true;
-                    self.slot.set_vsync_late_latch(true);
-                } else if self.high_rate_mode && self.ema_pushed < 1.05 {
-                    self.high_rate_mode = false;
-                    self.slot.set_vsync_late_latch(false);
-                }
-            }
-            if remaining > 0 {
-                self.consecutive_depth2 = self.consecutive_depth2.saturating_add(1);
-            } else {
-                self.consecutive_depth2 = 0;
-            }
-            frame
+            self.slot.take_for_vsync(deadline, &self.stop)
         }
 
         fn record_presented(&mut self, frame: &DecodedFrame) {
@@ -1173,7 +1283,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         }
 
         fn present_on_metal_link(&mut self, link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            if self.stop.load(Ordering::Acquire) || self.slot.is_occluded() {
+            if self.stop.load(Ordering::Acquire)
+                || self.slot.is_occluded()
+                || self.shared.pause_requested.load(Ordering::Acquire)
+            {
                 return;
             }
             let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
@@ -1189,7 +1302,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = update.targetTimestamp();
-            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts, false) else {
+            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
                 return;
             };
             if self.stop.load(Ordering::Acquire) {
@@ -1197,10 +1310,25 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 return;
             }
             self.sync_controls();
-            let drawable_obj = update.drawable();
-            let drawable_ptr = Retained::as_ptr(&drawable_obj) as *mut _;
-            let drawable_ref = unsafe { MetalDrawableRef::from_ptr(drawable_ptr) };
-            match self.renderer.present_frame(&frame, drawable_ref, self.adjust) {
+            let present_res = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    release_frame(&frame);
+                    return;
+                };
+                if self.stop.load(Ordering::Acquire) || self.shared.pause_requested.load(Ordering::Acquire) {
+                    drop(_layer_guard);
+                    release_frame(&frame);
+                    return;
+                }
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                let drawable_obj = update.drawable();
+                let drawable_ptr = Retained::as_ptr(&drawable_obj) as *mut _;
+                let drawable_ref = unsafe { MetalDrawableRef::from_ptr(drawable_ptr) };
+                self.renderer.present_frame(&frame, drawable_ref, self.adjust)
+            };
+            match present_res {
                 Ok(()) => self.record_presented(&frame),
                 Err(e) => {
                     if !self.present_error_logged {
@@ -1216,7 +1344,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
-            if self.slot.is_occluded() {
+            if self.slot.is_occluded() || self.shared.pause_requested.load(Ordering::Acquire) {
                 self.phase.was_occluded = true;
                 return;
             }
@@ -1231,15 +1359,28 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 });
             }
 
-            let ds = self.renderer.layer.drawable_size();
-            let (anchor_early, should_probe) = match self.phase.step((ds.width.to_bits(), ds.height.to_bits())) {
+            let ds = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    self.phase.was_occluded = true;
+                    return;
+                };
+                if self.shared.pause_requested.load(Ordering::Acquire) {
+                    self.phase.was_occluded = true;
+                    return;
+                }
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                self.renderer.layer.drawable_size()
+            };
+            let should_probe = match self.phase.step((ds.width.to_bits(), ds.height.to_bits())) {
                 PhaseStep::SkipTick => return,
-                PhaseStep::Present { anchor_early, probe } => (anchor_early, probe),
+                PhaseStep::Present { probe, .. } => probe,
             };
 
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = link.targetTimestamp();
-            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts, anchor_early) else {
+            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
                 return;
             };
             if self.stop.load(Ordering::Acquire) {
@@ -1247,29 +1388,50 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 return;
             }
             self.sync_controls();
-            if let Some(drawable) = self.renderer.layer.next_drawable() {
-                let drawable_ptr = drawable as *const MetalDrawableRef;
-                if should_probe {
-                    let monitor = self.phase.monitor.clone();
-                    let threshold_s = self.refresh_interval_s * 1.40;
-                    let handler = block2::RcBlock::new(move |dr: *mut AnyObject| {
-                        if dr.is_null() {
-                            return;
-                        }
-                        let pt: f64 = unsafe { msg_send![dr, presentedTime] };
-                        if pt > 0.0 {
-                            monitor.record(pt - target_ts, threshold_s);
-                        }
-                    });
-                    unsafe {
-                        let dr_obj = drawable_ptr as *mut AnyObject;
-                        let _: () = msg_send![dr_obj, addPresentedHandler: &*handler];
-                    }
+            let present_res = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    self.phase.was_occluded = true;
+                    release_frame(&frame);
+                    return;
+                };
+                if self.stop.load(Ordering::Acquire) || self.shared.pause_requested.load(Ordering::Acquire) {
+                    self.phase.was_occluded = true;
+                    drop(_layer_guard);
+                    release_frame(&frame);
+                    return;
                 }
-                match self
-                    .renderer
-                    .present_frame(&frame, unsafe { &*drawable_ptr }, self.adjust)
-                {
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                if let Some(drawable) = self.renderer.layer.next_drawable() {
+                    let drawable_ptr = drawable as *const MetalDrawableRef;
+                    if should_probe {
+                        let monitor = self.phase.monitor.clone();
+                        let threshold_s = self.refresh_interval_s * VSYNC_PHASE_THRESHOLD_FACTOR;
+                        let handler = block2::RcBlock::new(move |dr: *mut AnyObject| {
+                            if dr.is_null() {
+                                return;
+                            }
+                            let pt: f64 = unsafe { msg_send![dr, presentedTime] };
+                            if pt > 0.0 {
+                                monitor.record(pt - target_ts, threshold_s);
+                            }
+                        });
+                        unsafe {
+                            let dr_obj = drawable_ptr as *mut AnyObject;
+                            let _: () = msg_send![dr_obj, addPresentedHandler: &*handler];
+                        }
+                    }
+                    Some(
+                        self.renderer
+                            .present_frame(&frame, unsafe { &*drawable_ptr }, self.adjust),
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = present_res {
+                match res {
                     Ok(()) => {
                         self.phase.note_presented();
                         self.record_presented(&frame);
@@ -1501,12 +1663,12 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if state.stop.load(Ordering::Acquire) {
                 break;
             }
-            if state.slot.is_occluded() {
+            if state.slot.is_occluded() || state.shared.pause_requested.load(Ordering::Acquire) {
                 continue;
             }
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = now_ca + period_s * 0.78;
-            let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts, false) else {
+            let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts) else {
                 continue;
             };
             if state.stop.load(Ordering::Acquire) {
@@ -1514,23 +1676,38 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 break;
             }
             state.sync_controls();
-            with_autorelease_pool(|| {
+            let present_res = with_autorelease_pool(|| {
+                let Ok(_layer_guard) = state.shared.layer_lock.try_lock() else {
+                    return None;
+                };
+                if state.stop.load(Ordering::Acquire) || state.shared.pause_requested.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some((w, h)) = state.shared.take_pending_drawable_size() {
+                    state.renderer.apply_drawable_size(w, h);
+                }
                 if let Some(drawable) = state.renderer.layer.next_drawable() {
                     let drawable_ptr = drawable as *const MetalDrawableRef;
-                    match state
-                        .renderer
-                        .present_frame(&frame, unsafe { &*drawable_ptr }, state.adjust)
-                    {
-                        Ok(()) => state.record_presented(&frame),
-                        Err(e) => {
-                            if !state.present_error_logged {
-                                state.present_error_logged = true;
-                                eprintln!("[present] vsync cv error: {e}");
-                            }
+                    Some(
+                        state
+                            .renderer
+                            .present_frame(&frame, unsafe { &*drawable_ptr }, state.adjust),
+                    )
+                } else {
+                    None
+                }
+            });
+            if let Some(res) = present_res {
+                match res {
+                    Ok(()) => state.record_presented(&frame),
+                    Err(e) => {
+                        if !state.present_error_logged {
+                            state.present_error_logged = true;
+                            eprintln!("[present] vsync cv error: {e}");
                         }
                     }
                 }
-            });
+            }
             release_frame(&frame);
         }
 
@@ -1584,9 +1761,6 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 applied_hz_gen: 0,
                 prev_target_ts: 0.0,
                 refresh_interval_s: 1.0 / hz as f64,
-                ema_pushed: 1.0,
-                high_rate_mode: false,
-                consecutive_depth2: 0,
                 present_ms_ema: None,
                 present_error_logged: false,
                 phase: PhaseController::new(),
@@ -1680,6 +1854,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
         }
 
+        pub fn set_drawable_size(&self, width: u32, height: u32) {
+            self.shared.set_drawable_size(width, height);
+        }
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            self.shared.with_layer_paused(f)
+        }
+
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             let packed = self.shared.stream_dims.load(Ordering::Acquire);
             let w = (packed >> 32) as u32;
@@ -1750,6 +1932,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                             release_frame(&frame);
                             break;
                         }
+                        if shared_bg.pause_requested.load(Ordering::Acquire) {
+                            release_frame(&frame);
+                            continue;
+                        }
                         let scale = f32::from_bits(shared_bg.hud_scale_bits.load(Ordering::Acquire));
                         renderer.set_hud_scale(scale);
                         let hud_gen = shared_bg.hud_gen.load(Ordering::Acquire);
@@ -1758,9 +1944,24 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                             let text = shared_bg.hud_text.lock().unwrap().clone();
                             renderer.set_hud_text(text.as_deref());
                         }
-                        match renderer.present_to_layer_with_refresh(&mut frame, adjust, || {
-                            slot_bg.take_latest_if_visible()
-                        }) {
+                        let present_res = {
+                            let Ok(_layer_guard) = shared_bg.layer_lock.try_lock() else {
+                                release_frame(&frame);
+                                continue;
+                            };
+                            if stop_bg.load(Ordering::Acquire) || shared_bg.pause_requested.load(Ordering::Acquire) {
+                                drop(_layer_guard);
+                                release_frame(&frame);
+                                continue;
+                            }
+                            if let Some((w, h)) = shared_bg.take_pending_drawable_size() {
+                                with_autorelease_pool(|| renderer.apply_drawable_size(w, h));
+                            }
+                            renderer.present_to_layer_with_refresh(&mut frame, adjust, || {
+                                slot_bg.take_latest_if_visible()
+                            })
+                        };
+                        match present_res {
                             Ok((true, refreshed)) => {
                                 if refreshed && !slot_bg.is_occluded() && slot_bg.is_focused() {
                                     slot_bg.dropped_stale.fetch_add(1, Ordering::Relaxed);
@@ -1820,6 +2021,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         pub fn set_hud_text(&self, text: Option<&str>) {
             *self.shared.hud_text.lock().unwrap() = text.filter(|s| !s.is_empty()).map(str::to_string);
             self.shared.hud_gen.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn set_drawable_size(&self, width: u32, height: u32) {
+            self.shared.set_drawable_size(width, height);
+        }
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            self.shared.with_layer_paused(f)
         }
 
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
@@ -1932,6 +2141,12 @@ mod imp {
 
         pub fn set_preferred_hz(&self, _hz: f32) {}
 
+        pub fn set_drawable_size(&self, _width: u32, _height: u32) {}
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             None
         }
@@ -1956,6 +2171,12 @@ mod imp {
         pub fn set_hud_scale(&self, _scale: f32) {}
 
         pub fn set_hud_text(&self, _text: Option<&str>) {}
+
+        pub fn set_drawable_size(&self, _width: u32, _height: u32) {}
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
 
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             None
@@ -2037,65 +2258,68 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn vsync_phase_controller_heals_throttles_caps_and_rearms() {
-        let mut pc = imp::PhaseController::new();
+        let mut pc = PhaseController::new();
         let ds1 = (2624.0f64.to_bits(), 1640.0f64.to_bits());
         let ds2 = (1920.0f64.to_bits(), 1080.0f64.to_bits());
+        let refresh_interval_s = 1.0 / 60.0;
+        let threshold_s = refresh_interval_s * VSYNC_PHASE_THRESHOLD_FACTOR;
+        let healthy_delta_s = 0.0005;
+        let slipped_delta_s = refresh_interval_s;
 
         for _ in 0..19 {
             let step = pc.step(ds1);
-            assert!(matches!(step, imp::PhaseStep::Present { probe: false, .. }));
+            assert!(matches!(step, PhaseStep::Present { probe: false, .. }));
             pc.note_presented();
         }
-        assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: false, probe: true });
+        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
 
-        pc.monitor.record(0.033, 0.0233);
-        pc.monitor.record(0.033, 0.0233);
-        assert_eq!(pc.step(ds1), imp::PhaseStep::SkipTick);
-        assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: true, probe: false });
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
+        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: true, probe: false });
         pc.note_presented();
 
         for _ in 0..43 {
-            assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: false, probe: false });
+            assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: false });
         }
-        assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: false, probe: true });
-        pc.monitor.record(0.0167, 0.0233);
-        assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: false, probe: true });
-        assert_eq!(pc.step(ds1), imp::PhaseStep::Present { anchor_early: false, probe: false });
+        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
+        pc.monitor.record(healthy_delta_s, threshold_s);
+        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
+        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: false });
 
         for _ in 0..3 {
-            pc.monitor.record(0.033, 0.0233);
-            pc.monitor.record(0.033, 0.0233);
-            assert_eq!(pc.step(ds1), imp::PhaseStep::SkipTick);
+            pc.monitor.record(slipped_delta_s, threshold_s);
+            pc.monitor.record(slipped_delta_s, threshold_s);
+            assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
             for _ in 0..45 {
                 let _ = pc.step(ds1);
                 pc.note_presented();
             }
         }
-        pc.monitor.record(0.033, 0.0233);
-        pc.monitor.record(0.033, 0.0233);
-        assert!(matches!(pc.step(ds1), imp::PhaseStep::Present { .. }));
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert!(matches!(pc.step(ds1), PhaseStep::Present { .. }));
 
         pc.was_occluded = true;
         for _ in 0..14 {
-            assert!(matches!(pc.step(ds1), imp::PhaseStep::Present { probe: false, .. }));
+            assert!(matches!(pc.step(ds1), PhaseStep::Present { probe: false, .. }));
             pc.note_presented();
         }
-        assert!(matches!(pc.step(ds1), imp::PhaseStep::Present { probe: true, .. }));
-        pc.monitor.record(0.033, 0.0233);
-        pc.monitor.record(0.033, 0.0233);
-        assert_eq!(pc.step(ds1), imp::PhaseStep::SkipTick);
+        assert!(matches!(pc.step(ds1), PhaseStep::Present { probe: true, .. }));
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
 
         for _ in 0..14 {
-            assert!(matches!(pc.step(ds2), imp::PhaseStep::Present { probe: false, .. }));
+            assert!(matches!(pc.step(ds2), PhaseStep::Present { probe: false, .. }));
             pc.note_presented();
         }
-        assert!(matches!(pc.step(ds2), imp::PhaseStep::Present { probe: true, .. }));
-        pc.monitor.record(0.033, 0.0233);
-        pc.monitor.record(0.033, 0.0233);
-        assert_eq!(pc.step(ds2), imp::PhaseStep::SkipTick);
+        assert!(matches!(pc.step(ds2), PhaseStep::Present { probe: true, .. }));
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert_eq!(pc.step(ds2), PhaseStep::SkipTick);
     }
 
     #[cfg(target_os = "macos")]
@@ -2116,5 +2340,106 @@ mod tests {
             "ImmediatePresenter drop took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vsync_configures_metal_layer_drawable_count_and_display_sync() {
+        let immediate = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
+        assert_eq!(immediate.maximum_drawable_count(), 2);
+        assert!(!immediate.display_sync_enabled());
+
+        let vsync = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
+        assert_eq!(vsync.maximum_drawable_count(), 3);
+        assert!(vsync.display_sync_enabled());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn immediate_presenter_pauses_and_applies_drawable_size_without_deadlock() {
+        let renderer = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame1 = renderer.make_test_frame(320, 180).expect("test frame 1");
+        let frame2 = renderer.make_test_frame(320, 180).expect("test frame 2");
+        slot.store_frame(frame1);
+        let presenter = ImmediatePresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0);
+        presenter.set_drawable_size(1280, 720);
+        let mut ran = false;
+        presenter.with_layer_paused(|| {
+            ran = true;
+        });
+        assert!(ran);
+        slot.store_frame(frame2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "ImmediatePresenter drop took too long after pause/resize: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vsync_presenter_pauses_and_applies_drawable_size_without_deadlock() {
+        let renderer = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame1 = renderer.make_test_frame(320, 180).expect("test frame 1");
+        let frame2 = renderer.make_test_frame(320, 180).expect("test frame 2");
+        slot.store_frame(frame1);
+        let presenter = VsyncPresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0, 60.0);
+        presenter.set_drawable_size(1920, 1080);
+        let mut ran = false;
+        presenter.with_layer_paused(|| {
+            ran = true;
+        });
+        assert!(ran);
+        slot.store_frame(frame2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "VsyncPresenter drop took too long after pause/resize: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn presenter_stubs_support_drawable_size_and_pause() {
+        let vsync = VsyncPresenter;
+        vsync.set_drawable_size(1920, 1080);
+        let v_res = vsync.with_layer_paused(|| 42u32);
+        assert_eq!(v_res, 42);
+
+        let imm = ImmediatePresenter;
+        imm.set_drawable_size(1280, 720);
+        let i_res = imm.with_layer_paused(|| 99u32);
+        assert_eq!(i_res, 99);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_offscreen_burst_releases_cv_textures_via_completion_handler() {
+        let mut renderer = MetalRenderer::new().expect("renderer");
+        let frame = renderer.make_test_frame(320, 180).expect("test frame");
+        let burst = 20usize;
+        for _ in 0..burst {
+            let tex = renderer.render_offscreen(&frame, 320, 180).expect("offscreen");
+            let pixels = renderer.readback_bgra(&tex);
+            let idx = (90 * 320 + 240) * 4;
+            assert!(
+                pixels[idx + 2] > 100,
+                "expected rendered gradient pixel to be bright, got B={} G={} R={}",
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2]
+            );
+        }
+        assert_eq!(renderer.zero_copy_textures, (burst * 2) as u64);
+        release_test_frame(&frame);
+        drop(renderer);
     }
 }

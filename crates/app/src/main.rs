@@ -19,6 +19,8 @@ use state::{
     CmdSender, Command, CompiledKeybinds, HudMetrics, Keybind, KeybindAction, Keybinds, Phase, SettingsFile, Shared,
     ToastKind,
 };
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +38,113 @@ const OVERLAY_QUALITY_PRESETS: [(QualityPreset, &str, u32); 4] = [
     (QualityPreset::High, "Ultra", 80),
 ];
 const MAX_AUDIO_DROPDOWN_ITEMS: usize = 9;
+const CUSTOM_CURSOR_CACHE_CAPACITY: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomCursorKey {
+    name: String,
+    content_hash: u64,
+}
+
+impl CustomCursorKey {
+    fn from_cursor_image(name: &str, img: &quasar_protocol::cursor::CursorImage) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match &img.data {
+            quasar_protocol::cursor::CursorImageData::Rgba { width, height, pixels } => {
+                0u8.hash(&mut hasher);
+                width.hash(&mut hasher);
+                height.hash(&mut hasher);
+                img.hotspot_x.min(width.saturating_sub(1)).hash(&mut hasher);
+                img.hotspot_y.min(height.saturating_sub(1)).hash(&mut hasher);
+                pixels.hash(&mut hasher);
+            }
+            quasar_protocol::cursor::CursorImageData::Png(bytes) => {
+                1u8.hash(&mut hasher);
+                img.width.hash(&mut hasher);
+                img.height.hash(&mut hasher);
+                img.hotspot_x.hash(&mut hasher);
+                img.hotspot_y.hash(&mut hasher);
+                bytes.hash(&mut hasher);
+            }
+        }
+        Self {
+            name: name.to_string(),
+            content_hash: hasher.finish(),
+        }
+    }
+}
+
+struct CustomCursorCache<T> {
+    capacity: usize,
+    entries: HashMap<CustomCursorKey, T>,
+    order: VecDeque<CustomCursorKey>,
+}
+
+impl<T: Clone> CustomCursorCache<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &CustomCursorKey) -> Option<T> {
+        let value = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: CustomCursorKey, value: T) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), value);
+            self.touch(&key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn touch(&mut self, key: &CustomCursorKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn build_custom_cursor_source(
+    img: &quasar_protocol::cursor::CursorImage,
+) -> Option<winit::window::CustomCursorSource> {
+    let (w, h, pixels) = match &img.data {
+        quasar_protocol::cursor::CursorImageData::Rgba { width, height, pixels } => {
+            (*width, *height, pixels.clone())
+        }
+        quasar_protocol::cursor::CursorImageData::Png(bytes) => {
+            let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+            (decoded.width(), decoded.height(), decoded.into_raw())
+        }
+    };
+    if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return None;
+    }
+    let hx = img.hotspot_x.min(w.saturating_sub(1)) as u16;
+    let hy = img.hotspot_y.min(h.saturating_sub(1)) as u16;
+    winit::window::CustomCursor::from_rgba(pixels, w as u16, h as u16, hx, hy).ok()
+}
 
 fn format_elapsed_duration(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
@@ -1781,6 +1890,16 @@ mod platform_view {
             CATransaction::commit();
         }
 
+        // WHY: AppKit requires wantsLayer == NO before setLayer: + setWantsLayer:YES to enter layer-hosting mode (needed for Direct-to-Display scanout).
+        fn host_layer(view: &NSView, layer: &CALayer, bounds: NSRect, scale: f64) {
+            view.setLayer(None);
+            view.setWantsLayer(false);
+            view.setLayer(Some(layer));
+            view.setWantsLayer(true);
+            layer.setFrame(bounds);
+            layer.setContentsScale(scale);
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn attach(
             window: &Arc<Window>,
@@ -1826,10 +1945,7 @@ mod platform_view {
             let scale = window.scale_factor();
             let phys = window.inner_size();
             Self::with_disabled_ca_actions(|| {
-                content_view.setLayer(Some(&layer_retained));
-                content_view.setWantsLayer(true);
-                layer_retained.setFrame(frame);
-                layer_retained.setContentsScale(scale);
+                Self::host_layer(&content_view, &layer_retained, frame, scale);
                 Self::apply_drawable_size(layer_ptr, phys.width, phys.height);
             });
 
@@ -2893,20 +3009,19 @@ mod platform_view {
                 self.content_view.setWantsLayer(false);
                 self.content_view.setWantsLayer(true);
                 self.overlay_stream_host.setFrame(bounds);
-                self.overlay_stream_host.setLayer(Some(&layer_ret));
-                self.overlay_stream_host.setWantsLayer(true);
+                Self::host_layer(&self.overlay_stream_host, &layer_ret, bounds, scale);
                 self.content_view.addSubview(&self.overlay_stream_host);
-                layer_ret.setFrame(bounds);
-                layer_ret.setContentsScale(scale);
             } else {
                 self.overlay_stream_host.removeFromSuperview();
                 self.overlay_stream_host.setLayer(None);
-                self.content_view.setLayer(Some(&layer_ret));
-                self.content_view.setWantsLayer(true);
-                layer_ret.setFrame(bounds);
-                layer_ret.setContentsScale(scale);
+                self.overlay_stream_host.setWantsLayer(false);
+                Self::host_layer(&self.content_view, &layer_ret, bounds, scale);
             }
             self.overlay_mode_active = active;
+        }
+
+        pub fn overlay_mode_active(&self) -> bool {
+            self.overlay_mode_active
         }
 
         pub fn resize(&mut self, phys_width: u32, phys_height: u32, scale: f64) {
@@ -2923,7 +3038,6 @@ mod platform_view {
                     let _: () = msg_send![layer_obj, setFrame: frame];
                     let _: () = msg_send![layer_obj, setContentsScale: scale];
                 }
-                Self::apply_drawable_size(self.layer_ptr, phys_width, phys_height);
                 self.layout_overlays(lw, lh);
             });
         }
@@ -3389,7 +3503,10 @@ mod platform_view {
             self.overlay_stream_host.removeFromSuperview();
             Self::with_disabled_ca_actions(|| {
                 self.overlay_stream_host.setLayer(None);
+                self.overlay_stream_host.setWantsLayer(false);
                 let bounds = self.content_view.bounds();
+                self.content_view.setLayer(None);
+                self.content_view.setWantsLayer(false);
                 self.content_view.setLayer(self.saved_root_layer.as_deref());
                 self.content_view.setWantsLayer(true);
                 if let Some(root) = &self.saved_root_layer {
@@ -3438,6 +3555,10 @@ mod platform_view {
 
         pub fn measured_session_label_width(&self) -> u16 {
             0
+        }
+
+        pub fn overlay_mode_active(&self) -> bool {
+            false
         }
 
         pub fn resize(&mut self, _phys_width: u32, _phys_height: u32, _scale: f64) {}
@@ -3515,6 +3636,20 @@ impl StreamPresenter {
         }
     }
 
+    fn set_drawable_size(&self, width: u32, height: u32) {
+        match self {
+            StreamPresenter::Immediate(p) => p.set_drawable_size(width, height),
+            StreamPresenter::Vsync(v) => v.set_drawable_size(width, height),
+        }
+    }
+
+    fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self {
+            StreamPresenter::Immediate(p) => p.with_layer_paused(f),
+            StreamPresenter::Vsync(v) => v.with_layer_paused(f),
+        }
+    }
+
     fn stream_dims(&self) -> Option<(u32, u32)> {
         match self {
             StreamPresenter::Immediate(p) => p.stream_dims(),
@@ -3575,7 +3710,8 @@ struct StreamingUi {
     sense: f32,
     last_cursor_gen: u64,
     cursor_name_applied: Option<String>,
-    cursor_image_applied_name: Option<String>,
+    cursor_image_applied_key: Option<CustomCursorKey>,
+    custom_cursor_cache: CustomCursorCache<winit::window::CustomCursor>,
     last_raw_motion: Instant,
     window_phys_size: (u32, u32),
     window_scale: f64,
@@ -3635,6 +3771,28 @@ impl StreamingUi {
             self.overlay_state.dropdown_item_count = items.len();
             self.platform_view.set_audio_dropdown_items(&items);
             self.platform_view.set_layout_state(self.overlay_state);
+        }
+    }
+
+    fn set_session_overlay_visible(&mut self, visible: bool) {
+        let target_overlay_mode = visible || self.inactivity_overlay_visible;
+        if self.platform_view.overlay_mode_active() != target_overlay_mode {
+            self.presenter.with_layer_paused(|| {
+                self.platform_view.set_session_overlay_visible(visible);
+            });
+        } else {
+            self.platform_view.set_session_overlay_visible(visible);
+        }
+    }
+
+    fn set_inactivity_overlay(&mut self, remaining_secs: Option<u64>) {
+        let target_overlay_mode = remaining_secs.is_some() || self.session_overlay_open;
+        if self.platform_view.overlay_mode_active() != target_overlay_mode {
+            self.presenter.with_layer_paused(|| {
+                self.platform_view.set_inactivity_overlay(remaining_secs);
+            });
+        } else {
+            self.platform_view.set_inactivity_overlay(remaining_secs);
         }
     }
 }
@@ -3888,7 +4046,8 @@ impl App {
             sense,
             last_cursor_gen: 0,
             cursor_name_applied: None,
-            cursor_image_applied_name: None,
+            cursor_image_applied_key: None,
+            custom_cursor_cache: CustomCursorCache::new(CUSTOM_CURSOR_CACHE_CAPACITY),
             last_raw_motion: now - Duration::from_secs(10),
             window_phys_size: (phys.width.max(1), phys.height.max(1)),
             window_scale: scale,
@@ -4071,7 +4230,7 @@ impl App {
                 );
                 st.platform_view.set_layout_state(st.overlay_state);
             }
-            st.platform_view.set_session_overlay_visible(open);
+            st.set_session_overlay_visible(open);
         }
         self.sync_cursor_grab_and_shape(event_loop, true);
     }
@@ -4340,7 +4499,7 @@ impl App {
                 if let Some(st) = self.streaming.as_mut() {
                     st.inactivity_overlay_visible = false;
                     st.last_inactivity_secs = None;
-                    st.platform_view.set_inactivity_overlay(None);
+                    st.set_inactivity_overlay(None);
                 }
                 self.sync_cursor_grab_and_shape(event_loop, true);
             }
@@ -4411,7 +4570,7 @@ impl App {
             return;
         }
 
-        let (cur_name, cur_image, cur_image_name, applied_name, applied_img_name) = {
+        let (cur_name, cur_image, cur_image_name, applied_name, applied_img_key) = {
             let Some(st) = &self.streaming else { return };
             let guard = st.parts.cursor.lock().unwrap();
             (
@@ -4419,44 +4578,48 @@ impl App {
                 guard.image.clone(),
                 guard.image_name.clone(),
                 st.cursor_name_applied.clone(),
-                st.cursor_image_applied_name.clone(),
+                st.cursor_image_applied_key.clone(),
             )
         };
         let name = cur_name.unwrap_or_default();
         let want_image = name != "none"
             && cur_image.is_some()
             && cur_image_name.as_deref() == Some(name.as_str());
+        let desired_key = if want_image {
+            cur_image.as_deref().map(|img| CustomCursorKey::from_cursor_image(&name, img))
+        } else {
+            None
+        };
         if applied_name.as_deref() == Some(name.as_str()) {
-            if want_image && applied_img_name.as_deref() == Some(name.as_str()) {
+            if want_image && applied_img_key.is_some() && applied_img_key == desired_key {
                 return;
             }
-            if !want_image && applied_img_name.is_none() {
+            if !want_image && applied_img_key.is_none() {
                 return;
             }
         }
 
-        let mut applied_image = false;
+        let mut applied_key: Option<CustomCursorKey> = None;
         if want_image {
-            if let Some(img) = &cur_image {
-                let rgba: Option<(u32, u32, Vec<u8>)> = match &img.data {
-                    quasar_protocol::cursor::CursorImageData::Rgba { width, height, pixels } => {
-                        Some((*width, *height, pixels.clone()))
-                    }
-                    quasar_protocol::cursor::CursorImageData::Png(bytes) => {
-                        image::load_from_memory(bytes).ok().map(|d| {
-                            let rgba = d.to_rgba8();
-                            (rgba.width(), rgba.height(), rgba.into_raw())
-                        })
-                    }
+            if let (Some(img), Some(key)) = (cur_image.as_deref(), desired_key) {
+                let cached = self
+                    .streaming
+                    .as_mut()
+                    .and_then(|st| st.custom_cursor_cache.get(&key));
+                let custom = if let Some(hit) = cached {
+                    Some(hit)
+                } else {
+                    build_custom_cursor_source(img).map(|source| {
+                        let created = event_loop.create_custom_cursor(source);
+                        if let Some(st) = self.streaming.as_mut() {
+                            st.custom_cursor_cache.insert(key.clone(), created.clone());
+                        }
+                        created
+                    })
                 };
-                if let Some((w, h, pixels)) = rgba {
-                    let hx = (img.hotspot_x as u16).min(w.saturating_sub(1) as u16);
-                    let hy = (img.hotspot_y as u16).min(h.saturating_sub(1) as u16);
-                    if let Ok(source) = winit::window::CustomCursor::from_rgba(pixels, w as u16, h as u16, hx, hy) {
-                        let custom = event_loop.create_custom_cursor(source);
-                        window.set_cursor(custom);
-                        applied_image = true;
-                    }
+                if let Some(custom) = custom {
+                    window.set_cursor(custom);
+                    applied_key = Some(key);
                 }
             }
         } else {
@@ -4464,7 +4627,7 @@ impl App {
         }
 
         if let Some(st) = self.streaming.as_mut() {
-            st.cursor_image_applied_name = if applied_image { Some(name.clone()) } else { None };
+            st.cursor_image_applied_key = applied_key;
             st.cursor_name_applied = Some(name);
         }
     }
@@ -4533,7 +4696,7 @@ impl App {
                 st.inactivity_overlay_visible = true;
                 if st.last_inactivity_secs != Some(rem) || !was_visible {
                     st.last_inactivity_secs = Some(rem);
-                    st.platform_view.set_inactivity_overlay(Some(rem));
+                    st.set_inactivity_overlay(Some(rem));
                 }
                 if !was_visible {
                     st.kb_mouse.release_all(&st.parts.input);
@@ -4545,7 +4708,7 @@ impl App {
             } else if st.inactivity_overlay_visible {
                 st.inactivity_overlay_visible = false;
                 st.last_inactivity_secs = None;
-                st.platform_view.set_inactivity_overlay(None);
+                st.set_inactivity_overlay(None);
                 cursor_resync_needed = true;
             }
         }
@@ -4976,7 +5139,10 @@ impl App {
                     st.window_scale = scale;
                     st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
-                    st.platform_view.resize(size.width, size.height, scale);
+                    st.presenter.set_drawable_size(size.width, size.height);
+                    st.presenter.with_layer_paused(|| {
+                        st.platform_view.resize(size.width, size.height, scale);
+                    });
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -4987,7 +5153,10 @@ impl App {
                     st.window_scale = scale;
                     st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
-                    st.platform_view.resize(size.width, size.height, scale);
+                    st.presenter.set_drawable_size(size.width, size.height);
+                    st.presenter.with_layer_paused(|| {
+                        st.platform_view.resize(size.width, size.height, scale);
+                    });
                 }
             }
             WindowEvent::KeyboardInput { event: key_event, .. } => {
@@ -5424,7 +5593,34 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 }
 
+// WHY: On macOS 26+ SDK builds, AppKit enables NSApplicationUpdateCycleEnabled
+// by default, which caps NSEvent mouse polling to the display refresh rate
+// (VSync). Registering NO via registerDefaults: opts out for both `cargo run`
+// and `.app` bundles without persisting across launches, while preserving
+// `-NSApplicationUpdateCycleEnabled YES` CLI overrides for A/B testing.
+#[cfg(target_os = "macos")]
+fn disable_macos_appkit_update_cycle() {
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
+
+    autoreleasepool(|_| {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key: &NSString = ns_string!("NSApplicationUpdateCycleEnabled");
+        let value = NSNumber::numberWithBool(false);
+        let value_obj: &AnyObject = value.as_ref();
+        let dict = NSDictionary::from_slices(&[key], &[value_obj]);
+        // SAFETY: `dict` maps an `NSString` key to a valid property-list `NSNumber`
+        // boolean value, matching `NSUserDefaults.registerDefaults:` requirements.
+        unsafe {
+            defaults.registerDefaults(&dict);
+        }
+    });
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    disable_macos_appkit_update_cycle();
     quasar_media::promote_current_thread_interactive();
     install_crypto_provider();
     let lock_path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -5683,5 +5879,85 @@ mod tests {
             dd_open.audio_dropdown_items[1].y > dd_open.audio_dropdown_items[0].y + dd_open.audio_dropdown_items[0].h + 2.0,
             "audio dropdown items must have clean vertical spacing"
         );
+    }
+
+    fn make_rgba_cursor(width: u32, height: u32, hx: u32, hy: u32, fill: u8) -> quasar_protocol::cursor::CursorImage {
+        quasar_protocol::cursor::CursorImage {
+            hotspot_x: hx,
+            hotspot_y: hy,
+            width,
+            height,
+            data: quasar_protocol::cursor::CursorImageData::Rgba {
+                width,
+                height,
+                pixels: vec![fill; (width * height * 4) as usize],
+            },
+        }
+    }
+
+    #[test]
+    fn custom_cursor_cache_hits_and_detects_hotspot_or_pixel_updates() {
+        let mut cache = CustomCursorCache::new(CUSTOM_CURSOR_CACHE_CAPACITY);
+        let arrow_a = make_rgba_cursor(16, 16, 1, 2, 0xAA);
+        let arrow_a_same = make_rgba_cursor(16, 16, 1, 2, 0xAA);
+        let arrow_new_hotspot = make_rgba_cursor(16, 16, 4, 5, 0xAA);
+        let arrow_new_pixels = make_rgba_cursor(16, 16, 1, 2, 0xBB);
+
+        let key_a = CustomCursorKey::from_cursor_image("arrow", &arrow_a);
+        let key_a_same = CustomCursorKey::from_cursor_image("arrow", &arrow_a_same);
+        let key_hotspot = CustomCursorKey::from_cursor_image("arrow", &arrow_new_hotspot);
+        let key_pixels = CustomCursorKey::from_cursor_image("arrow", &arrow_new_pixels);
+
+        assert_eq!(key_a, key_a_same);
+        assert_ne!(key_a, key_hotspot, "hotspot change under same name must invalidate cache key");
+        assert_ne!(key_a, key_pixels, "pixel change under same name must invalidate cache key");
+
+        cache.insert(key_a.clone(), 1usize);
+        assert_eq!(cache.get(&key_a_same), Some(1));
+        assert_eq!(cache.get(&key_hotspot), None);
+        assert_eq!(cache.get(&key_pixels), None);
+
+        cache.insert(key_hotspot.clone(), 2usize);
+        assert_eq!(cache.get(&key_hotspot), Some(2));
+        assert_eq!(cache.get(&key_a), Some(1));
+    }
+
+    #[test]
+    fn custom_cursor_cache_enforces_lru_eviction_bounds() {
+        let mut cache = CustomCursorCache::new(3);
+        let k0 = CustomCursorKey::from_cursor_image("c0", &make_rgba_cursor(2, 2, 0, 0, 1));
+        let k1 = CustomCursorKey::from_cursor_image("c1", &make_rgba_cursor(2, 2, 0, 0, 2));
+        let k2 = CustomCursorKey::from_cursor_image("c2", &make_rgba_cursor(2, 2, 0, 0, 3));
+        let k3 = CustomCursorKey::from_cursor_image("c3", &make_rgba_cursor(2, 2, 0, 0, 4));
+
+        cache.insert(k0.clone(), 10usize);
+        cache.insert(k1.clone(), 20usize);
+        cache.insert(k2.clone(), 30usize);
+        assert_eq!(cache.len(), 3);
+
+        // Access k0 so k1 becomes least recently used.
+        assert_eq!(cache.get(&k0), Some(10));
+        cache.insert(k3.clone(), 40usize);
+
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&k1), None, "least recently used cursor must be evicted");
+        assert_eq!(cache.get(&k0), Some(10));
+        assert_eq!(cache.get(&k2), Some(30));
+        assert_eq!(cache.get(&k3), Some(40));
+    }
+
+    #[test]
+    fn build_custom_cursor_source_handles_rgba_and_malformed_png_safely() {
+        let valid_rgba = make_rgba_cursor(4, 4, 10, 10, 0xFF);
+        assert!(build_custom_cursor_source(&valid_rgba).is_some());
+
+        let malformed_png = quasar_protocol::cursor::CursorImage {
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 16,
+            height: 16,
+            data: quasar_protocol::cursor::CursorImageData::Png(b"\x89PNG\r\n\x1a\ncorrupt".to_vec()),
+        };
+        assert!(build_custom_cursor_source(&malformed_png).is_none());
     }
 }
