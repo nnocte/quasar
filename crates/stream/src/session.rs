@@ -1120,6 +1120,9 @@ fn run_vt_decode_worker(
                                 DecodeParams::Av1 { .. } => "av1",
                             };
                             inner.log(format!("[vt] {tag} session created {w}x{h}"));
+                            for (prop, status) in d.property_statuses().warnings() {
+                                inner.log(format!("[vt] {tag} property {prop} failed ({status})"));
+                            }
                             inner.stats.update(|s| {
                                 s.width = w;
                                 s.height = h;

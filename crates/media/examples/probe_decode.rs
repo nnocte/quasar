@@ -57,7 +57,13 @@ fn main() {
     println!("sample: {} nals, {} access units, sps={}B pps={}B", nals.len(), aus.len(), sps.len(), pps.len());
 
     let mut decoder = VtDecoder::new_h264(sps, pps, quasar_media::vt_decoder::FrameSlot::new()).expect("VT session");
-    println!("format dimensions: {:?}", decoder.dimensions());
+    let props = decoder.property_statuses();
+    println!(
+        "format dimensions: {:?}, properties: real_time={} output_pool_min_buffers={}",
+        decoder.dimensions(),
+        props.real_time,
+        props.output_pool_min_buffers
+    );
 
     let start = Instant::now();
     for (i, au) in aus.iter().enumerate() {

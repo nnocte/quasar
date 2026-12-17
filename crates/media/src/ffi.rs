@@ -122,6 +122,7 @@ mod macos {
         pub fn VTSessionSetProperty(session: *mut c_void, property_key: CFStringRef, property_value: CFTypeRef) -> OSStatus;
         pub static kVTDecompressionPropertyKey_RealTime: CFStringRef;
         pub static kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount: CFStringRef;
+        pub static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
         pub fn VTIsHardwareDecodeSupported(codec_type: u32) -> bool;
 
         pub fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -174,6 +175,10 @@ mod macos {
             sample_size_array: *const usize,
             sample_buffer_out: *mut CMSampleBufferRef,
         ) -> OSStatus;
+
+        pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+        pub static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+        pub static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
 
         pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
         pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
