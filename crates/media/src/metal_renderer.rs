@@ -517,6 +517,11 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             self.layer.display_sync_enabled()
         }
 
+        pub(super) fn apply_drawable_size(&self, width: u32, height: u32) {
+            let layer_ref: &CAMetalLayer = unsafe { &*(self.layer_ptr().cast::<CAMetalLayer>()) };
+            layer_ref.setDrawableSize(NSSize::new(width.max(1) as f64, height.max(1) as f64));
+        }
+
         fn uniforms_for(
             src_w: u32,
             src_h: u32,
@@ -927,7 +932,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
     use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
-    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSSize};
     use objc2_quartz_core::{
         CADisplayLink, CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
         CAMetalLayer,
@@ -946,6 +951,9 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         stream_dims: AtomicU64,
         present_ms_bits: AtomicU64,
         present_logged: AtomicBool,
+        layer_lock: Mutex<()>,
+        pause_requested: AtomicBool,
+        pending_drawable_size: AtomicU64,
     }
 
     impl VsyncShared {
@@ -959,7 +967,38 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 stream_dims: AtomicU64::new(0),
                 present_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
                 present_logged: AtomicBool::new(false),
+                layer_lock: Mutex::new(()),
+                pause_requested: AtomicBool::new(false),
+                pending_drawable_size: AtomicU64::new(0),
             }
+        }
+
+        fn set_drawable_size(&self, width: u32, height: u32) {
+            let packed = ((width.max(1) as u64) << 32) | (height.max(1) as u64);
+            self.pending_drawable_size.store(packed, Ordering::Release);
+        }
+
+        fn take_pending_drawable_size(&self) -> Option<(u32, u32)> {
+            let packed = self.pending_drawable_size.swap(0, Ordering::AcqRel);
+            let w = (packed >> 32) as u32;
+            let h = (packed & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        }
+
+        fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            struct PauseReset<'a>(&'a AtomicBool);
+            impl Drop for PauseReset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            self.pause_requested.store(true, Ordering::Release);
+            let reset = PauseReset(&self.pause_requested);
+            let guard = self.layer_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let result = f();
+            drop(reset);
+            drop(guard);
+            result
         }
     }
 
@@ -1183,7 +1222,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         }
 
         fn present_on_metal_link(&mut self, link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            if self.stop.load(Ordering::Acquire) || self.slot.is_occluded() {
+            if self.stop.load(Ordering::Acquire)
+                || self.slot.is_occluded()
+                || self.shared.pause_requested.load(Ordering::Acquire)
+            {
                 return;
             }
             let hz_gen = self.shared.hz_gen.load(Ordering::Acquire);
@@ -1207,10 +1249,25 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 return;
             }
             self.sync_controls();
-            let drawable_obj = update.drawable();
-            let drawable_ptr = Retained::as_ptr(&drawable_obj) as *mut _;
-            let drawable_ref = unsafe { MetalDrawableRef::from_ptr(drawable_ptr) };
-            match self.renderer.present_frame(&frame, drawable_ref, self.adjust) {
+            let present_res = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    release_frame(&frame);
+                    return;
+                };
+                if self.stop.load(Ordering::Acquire) || self.shared.pause_requested.load(Ordering::Acquire) {
+                    drop(_layer_guard);
+                    release_frame(&frame);
+                    return;
+                }
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                let drawable_obj = update.drawable();
+                let drawable_ptr = Retained::as_ptr(&drawable_obj) as *mut _;
+                let drawable_ref = unsafe { MetalDrawableRef::from_ptr(drawable_ptr) };
+                self.renderer.present_frame(&frame, drawable_ref, self.adjust)
+            };
+            match present_res {
                 Ok(()) => self.record_presented(&frame),
                 Err(e) => {
                     if !self.present_error_logged {
@@ -1226,7 +1283,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
-            if self.slot.is_occluded() {
+            if self.slot.is_occluded() || self.shared.pause_requested.load(Ordering::Acquire) {
                 self.phase.was_occluded = true;
                 return;
             }
@@ -1241,7 +1298,20 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 });
             }
 
-            let ds = self.renderer.layer.drawable_size();
+            let ds = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    self.phase.was_occluded = true;
+                    return;
+                };
+                if self.shared.pause_requested.load(Ordering::Acquire) {
+                    self.phase.was_occluded = true;
+                    return;
+                }
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                self.renderer.layer.drawable_size()
+            };
             let (anchor_early, should_probe) = match self.phase.step((ds.width.to_bits(), ds.height.to_bits())) {
                 PhaseStep::SkipTick => return,
                 PhaseStep::Present { anchor_early, probe } => (anchor_early, probe),
@@ -1257,29 +1327,50 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 return;
             }
             self.sync_controls();
-            if let Some(drawable) = self.renderer.layer.next_drawable() {
-                let drawable_ptr = drawable as *const MetalDrawableRef;
-                if should_probe {
-                    let monitor = self.phase.monitor.clone();
-                    let threshold_s = self.refresh_interval_s * 1.40;
-                    let handler = block2::RcBlock::new(move |dr: *mut AnyObject| {
-                        if dr.is_null() {
-                            return;
-                        }
-                        let pt: f64 = unsafe { msg_send![dr, presentedTime] };
-                        if pt > 0.0 {
-                            monitor.record(pt - target_ts, threshold_s);
-                        }
-                    });
-                    unsafe {
-                        let dr_obj = drawable_ptr as *mut AnyObject;
-                        let _: () = msg_send![dr_obj, addPresentedHandler: &*handler];
-                    }
+            let present_res = {
+                let Ok(_layer_guard) = self.shared.layer_lock.try_lock() else {
+                    self.phase.was_occluded = true;
+                    release_frame(&frame);
+                    return;
+                };
+                if self.stop.load(Ordering::Acquire) || self.shared.pause_requested.load(Ordering::Acquire) {
+                    self.phase.was_occluded = true;
+                    drop(_layer_guard);
+                    release_frame(&frame);
+                    return;
                 }
-                match self
-                    .renderer
-                    .present_frame(&frame, unsafe { &*drawable_ptr }, self.adjust)
-                {
+                if let Some((w, h)) = self.shared.take_pending_drawable_size() {
+                    self.renderer.apply_drawable_size(w, h);
+                }
+                if let Some(drawable) = self.renderer.layer.next_drawable() {
+                    let drawable_ptr = drawable as *const MetalDrawableRef;
+                    if should_probe {
+                        let monitor = self.phase.monitor.clone();
+                        let threshold_s = self.refresh_interval_s * 1.40;
+                        let handler = block2::RcBlock::new(move |dr: *mut AnyObject| {
+                            if dr.is_null() {
+                                return;
+                            }
+                            let pt: f64 = unsafe { msg_send![dr, presentedTime] };
+                            if pt > 0.0 {
+                                monitor.record(pt - target_ts, threshold_s);
+                            }
+                        });
+                        unsafe {
+                            let dr_obj = drawable_ptr as *mut AnyObject;
+                            let _: () = msg_send![dr_obj, addPresentedHandler: &*handler];
+                        }
+                    }
+                    Some(
+                        self.renderer
+                            .present_frame(&frame, unsafe { &*drawable_ptr }, self.adjust),
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = present_res {
+                match res {
                     Ok(()) => {
                         self.phase.note_presented();
                         self.record_presented(&frame);
@@ -1511,7 +1602,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if state.stop.load(Ordering::Acquire) {
                 break;
             }
-            if state.slot.is_occluded() {
+            if state.slot.is_occluded() || state.shared.pause_requested.load(Ordering::Acquire) {
                 continue;
             }
             let now_ca = unsafe { CACurrentMediaTime() };
@@ -1524,23 +1615,38 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 break;
             }
             state.sync_controls();
-            with_autorelease_pool(|| {
+            let present_res = with_autorelease_pool(|| {
+                let Ok(_layer_guard) = state.shared.layer_lock.try_lock() else {
+                    return None;
+                };
+                if state.stop.load(Ordering::Acquire) || state.shared.pause_requested.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some((w, h)) = state.shared.take_pending_drawable_size() {
+                    state.renderer.apply_drawable_size(w, h);
+                }
                 if let Some(drawable) = state.renderer.layer.next_drawable() {
                     let drawable_ptr = drawable as *const MetalDrawableRef;
-                    match state
-                        .renderer
-                        .present_frame(&frame, unsafe { &*drawable_ptr }, state.adjust)
-                    {
-                        Ok(()) => state.record_presented(&frame),
-                        Err(e) => {
-                            if !state.present_error_logged {
-                                state.present_error_logged = true;
-                                eprintln!("[present] vsync cv error: {e}");
-                            }
+                    Some(
+                        state
+                            .renderer
+                            .present_frame(&frame, unsafe { &*drawable_ptr }, state.adjust),
+                    )
+                } else {
+                    None
+                }
+            });
+            if let Some(res) = present_res {
+                match res {
+                    Ok(()) => state.record_presented(&frame),
+                    Err(e) => {
+                        if !state.present_error_logged {
+                            state.present_error_logged = true;
+                            eprintln!("[present] vsync cv error: {e}");
                         }
                     }
                 }
-            });
+            }
             release_frame(&frame);
         }
 
@@ -1690,6 +1796,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
         }
 
+        pub fn set_drawable_size(&self, width: u32, height: u32) {
+            self.shared.set_drawable_size(width, height);
+        }
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            self.shared.with_layer_paused(f)
+        }
+
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             let packed = self.shared.stream_dims.load(Ordering::Acquire);
             let w = (packed >> 32) as u32;
@@ -1760,6 +1874,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                             release_frame(&frame);
                             break;
                         }
+                        if shared_bg.pause_requested.load(Ordering::Acquire) {
+                            release_frame(&frame);
+                            continue;
+                        }
                         let scale = f32::from_bits(shared_bg.hud_scale_bits.load(Ordering::Acquire));
                         renderer.set_hud_scale(scale);
                         let hud_gen = shared_bg.hud_gen.load(Ordering::Acquire);
@@ -1768,9 +1886,24 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                             let text = shared_bg.hud_text.lock().unwrap().clone();
                             renderer.set_hud_text(text.as_deref());
                         }
-                        match renderer.present_to_layer_with_refresh(&mut frame, adjust, || {
-                            slot_bg.take_latest_if_visible()
-                        }) {
+                        let present_res = {
+                            let Ok(_layer_guard) = shared_bg.layer_lock.try_lock() else {
+                                release_frame(&frame);
+                                continue;
+                            };
+                            if stop_bg.load(Ordering::Acquire) || shared_bg.pause_requested.load(Ordering::Acquire) {
+                                drop(_layer_guard);
+                                release_frame(&frame);
+                                continue;
+                            }
+                            if let Some((w, h)) = shared_bg.take_pending_drawable_size() {
+                                with_autorelease_pool(|| renderer.apply_drawable_size(w, h));
+                            }
+                            renderer.present_to_layer_with_refresh(&mut frame, adjust, || {
+                                slot_bg.take_latest_if_visible()
+                            })
+                        };
+                        match present_res {
                             Ok((true, refreshed)) => {
                                 if refreshed && !slot_bg.is_occluded() && slot_bg.is_focused() {
                                     slot_bg.dropped_stale.fetch_add(1, Ordering::Relaxed);
@@ -1830,6 +1963,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         pub fn set_hud_text(&self, text: Option<&str>) {
             *self.shared.hud_text.lock().unwrap() = text.filter(|s| !s.is_empty()).map(str::to_string);
             self.shared.hud_gen.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn set_drawable_size(&self, width: u32, height: u32) {
+            self.shared.set_drawable_size(width, height);
+        }
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            self.shared.with_layer_paused(f)
         }
 
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
@@ -1942,6 +2083,12 @@ mod imp {
 
         pub fn set_preferred_hz(&self, _hz: f32) {}
 
+        pub fn set_drawable_size(&self, _width: u32, _height: u32) {}
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             None
         }
@@ -1966,6 +2113,12 @@ mod imp {
         pub fn set_hud_scale(&self, _scale: f32) {}
 
         pub fn set_hud_text(&self, _text: Option<&str>) {}
+
+        pub fn set_drawable_size(&self, _width: u32, _height: u32) {}
+
+        pub fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
 
         pub fn stream_dims(&self) -> Option<(u32, u32)> {
             None
@@ -2138,5 +2291,71 @@ mod tests {
         let vsync = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
         assert_eq!(vsync.maximum_drawable_count(), 3);
         assert!(vsync.display_sync_enabled());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn immediate_presenter_pauses_and_applies_drawable_size_without_deadlock() {
+        let renderer = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame1 = renderer.make_test_frame(320, 180).expect("test frame 1");
+        let frame2 = renderer.make_test_frame(320, 180).expect("test frame 2");
+        slot.store_frame(frame1);
+        let presenter = ImmediatePresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0);
+        presenter.set_drawable_size(1280, 720);
+        let mut ran = false;
+        presenter.with_layer_paused(|| {
+            ran = true;
+        });
+        assert!(ran);
+        slot.store_frame(frame2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "ImmediatePresenter drop took too long after pause/resize: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vsync_presenter_pauses_and_applies_drawable_size_without_deadlock() {
+        let renderer = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
+        let slot = crate::vt_decoder::FrameSlot::new();
+        let frame1 = renderer.make_test_frame(320, 180).expect("test frame 1");
+        let frame2 = renderer.make_test_frame(320, 180).expect("test frame 2");
+        slot.store_frame(frame1);
+        let presenter = VsyncPresenter::start(renderer, slot.clone(), ColorAdjust::default(), 2.0, 60.0);
+        presenter.set_drawable_size(1920, 1080);
+        let mut ran = false;
+        presenter.with_layer_paused(|| {
+            ran = true;
+        });
+        assert!(ran);
+        slot.store_frame(frame2);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let t0 = std::time::Instant::now();
+        drop(presenter);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "VsyncPresenter drop took too long after pause/resize: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn presenter_stubs_support_drawable_size_and_pause() {
+        let vsync = VsyncPresenter;
+        vsync.set_drawable_size(1920, 1080);
+        let v_res = vsync.with_layer_paused(|| 42u32);
+        assert_eq!(v_res, 42);
+
+        let imm = ImmediatePresenter;
+        imm.set_drawable_size(1280, 720);
+        let i_res = imm.with_layer_paused(|| 99u32);
+        assert_eq!(i_res, 99);
     }
 }
