@@ -1781,6 +1781,16 @@ mod platform_view {
             CATransaction::commit();
         }
 
+        // WHY: AppKit requires wantsLayer == NO before setLayer: + setWantsLayer:YES to enter layer-hosting mode (needed for Direct-to-Display scanout).
+        fn host_layer(view: &NSView, layer: &CALayer, bounds: NSRect, scale: f64) {
+            view.setLayer(None);
+            view.setWantsLayer(false);
+            view.setLayer(Some(layer));
+            view.setWantsLayer(true);
+            layer.setFrame(bounds);
+            layer.setContentsScale(scale);
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn attach(
             window: &Arc<Window>,
@@ -1826,10 +1836,7 @@ mod platform_view {
             let scale = window.scale_factor();
             let phys = window.inner_size();
             Self::with_disabled_ca_actions(|| {
-                content_view.setLayer(Some(&layer_retained));
-                content_view.setWantsLayer(true);
-                layer_retained.setFrame(frame);
-                layer_retained.setContentsScale(scale);
+                Self::host_layer(&content_view, &layer_retained, frame, scale);
                 Self::apply_drawable_size(layer_ptr, phys.width, phys.height);
             });
 
@@ -2893,18 +2900,13 @@ mod platform_view {
                 self.content_view.setWantsLayer(false);
                 self.content_view.setWantsLayer(true);
                 self.overlay_stream_host.setFrame(bounds);
-                self.overlay_stream_host.setLayer(Some(&layer_ret));
-                self.overlay_stream_host.setWantsLayer(true);
+                Self::host_layer(&self.overlay_stream_host, &layer_ret, bounds, scale);
                 self.content_view.addSubview(&self.overlay_stream_host);
-                layer_ret.setFrame(bounds);
-                layer_ret.setContentsScale(scale);
             } else {
                 self.overlay_stream_host.removeFromSuperview();
                 self.overlay_stream_host.setLayer(None);
-                self.content_view.setLayer(Some(&layer_ret));
-                self.content_view.setWantsLayer(true);
-                layer_ret.setFrame(bounds);
-                layer_ret.setContentsScale(scale);
+                self.overlay_stream_host.setWantsLayer(false);
+                Self::host_layer(&self.content_view, &layer_ret, bounds, scale);
             }
             self.overlay_mode_active = active;
         }
@@ -3389,7 +3391,10 @@ mod platform_view {
             self.overlay_stream_host.removeFromSuperview();
             Self::with_disabled_ca_actions(|| {
                 self.overlay_stream_host.setLayer(None);
+                self.overlay_stream_host.setWantsLayer(false);
                 let bounds = self.content_view.bounds();
+                self.content_view.setLayer(None);
+                self.content_view.setWantsLayer(false);
                 self.content_view.setLayer(self.saved_root_layer.as_deref());
                 self.content_view.setWantsLayer(true);
                 if let Some(root) = &self.saved_root_layer {
