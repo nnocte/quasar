@@ -870,7 +870,7 @@ impl PtsUnwrapper {
     }
 }
 
-const MAX_DECODE_QUEUE: usize = 12;
+const MAX_DECODE_QUEUE: usize = 4;
 
 enum DecodeParams {
     H264 { sps: Vec<u8>, pps: Vec<u8> },
@@ -3100,5 +3100,25 @@ mod tests {
         q.push_reset();
         assert!(matches!(q.pop(), DecodeWork::ForceReset));
         assert!(matches!(q.pop(), DecodeWork::Frame { pts: 10, .. }));
+    }
+
+    #[test]
+    fn decode_queue_caps_at_four_and_overflows_on_fifth_p_frame() {
+        const _: () = assert!(MAX_DECODE_QUEUE <= 4);
+
+        let q = DecodeQueue::new();
+        let (kf_tx, mut kf_rx) = mpsc::channel::<&'static str>(8);
+        q.mark_decoder_ready();
+
+        for pts in 1..=4 {
+            queue_frame(&q, pts, false, &kf_tx);
+            assert!(kf_rx.try_recv().is_err(), "frame {pts} should not overflow decode queue");
+        }
+        assert_eq!(q.state.lock().unwrap().items.len(), 4);
+
+        queue_frame(&q, 5, false, &kf_tx);
+        assert_eq!(kf_rx.try_recv().ok(), Some("decode queue overflow"));
+        assert!(q.state.lock().unwrap().items.is_empty());
+        assert!(q.state.lock().unwrap().need_keyframe);
     }
 }
