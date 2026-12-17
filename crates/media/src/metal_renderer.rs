@@ -625,7 +625,8 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer.set_opaque(true);
             layer.remove_all_animations();
             layer.set_display_sync_enabled(vsync);
-            layer.set_maximum_drawable_count(if vsync { 3 } else { 2 });
+            // WHY: VSync-OFF needs 3 drawables on macOS; with 2, WindowServer input/event bursts exhaust the pool and stall nextDrawable() ~16.5 ms, clamping 120 fps streams to 60 fps on 60 Hz displays.
+            layer.set_maximum_drawable_count(3);
 
             Ok(Self {
                 device,
@@ -2346,7 +2347,7 @@ mod tests {
     #[test]
     fn vsync_configures_metal_layer_drawable_count_and_display_sync() {
         let immediate = MetalRenderer::new_with_vsync(false).expect("immediate renderer");
-        assert_eq!(immediate.maximum_drawable_count(), 2);
+        assert_eq!(immediate.maximum_drawable_count(), 3);
         assert!(!immediate.display_sync_enabled());
 
         let vsync = MetalRenderer::new_with_vsync(true).expect("vsync renderer");
