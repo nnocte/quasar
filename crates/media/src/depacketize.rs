@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpHeader {
@@ -34,7 +35,8 @@ impl AccessUnit {
     }
 }
 
-const REORDER_WINDOW: usize = 256;
+const REORDER_WINDOW: usize = 64;
+pub const REORDER_STALL_TIMEOUT: Duration = Duration::from_millis(7);
 
 #[derive(Debug, Clone)]
 struct BufferedPacket {
@@ -70,9 +72,11 @@ impl ReorderStats {
 struct ReorderQueue {
     expected_seq: Option<u16>,
     last_in_order_ts: Option<u32>,
+    last_in_order_marker: bool,
     slots: Vec<Option<BufferedPacket>>,
     buffered_count: usize,
     gap_origin_ts: Option<u32>,
+    gap_opened_at: Option<Instant>,
 }
 
 enum OrderedItem<'a> {
@@ -90,6 +94,23 @@ impl ReorderQueue {
         }
     }
 
+    #[inline]
+    fn stall_deadline(&self) -> Option<Instant> {
+        self.gap_opened_at.map(|opened| opened + REORDER_STALL_TIMEOUT)
+    }
+
+    fn flush_if_stalled<'a, F>(&mut self, now: Instant, mut deliver: F)
+    where
+        F: FnMut(OrderedItem<'a>),
+    {
+        let Some(opened) = self.gap_opened_at else {
+            return;
+        };
+        if now.saturating_duration_since(opened) >= REORDER_STALL_TIMEOUT {
+            self.force_advance_past_gap(now, &mut deliver);
+        }
+    }
+
     fn push<'a, F>(&mut self, header: RtpHeader, payload: &'a [u8], mut deliver: F)
     where
         F: FnMut(OrderedItem<'a>),
@@ -97,6 +118,7 @@ impl ReorderQueue {
         let Some(expected) = self.expected_seq else {
             self.expected_seq = Some(header.sequence.wrapping_add(1));
             self.last_in_order_ts = Some(header.timestamp);
+            self.last_in_order_marker = header.marker;
             deliver(OrderedItem::Borrowed(header, payload));
             return;
         };
@@ -109,12 +131,17 @@ impl ReorderQueue {
         if diff == 0 {
             self.expected_seq = Some(expected.wrapping_add(1));
             self.last_in_order_ts = Some(header.timestamp);
+            self.last_in_order_marker = header.marker;
             deliver(OrderedItem::Borrowed(header, payload));
             if self.buffered_count > 0 {
                 self.drain_ready(&mut deliver);
                 if self.buffered_count == 0 {
                     self.gap_origin_ts = None;
+                    self.gap_opened_at = None;
                     deliver(OrderedItem::Event(ReorderEvent::GapHealed));
+                } else if self.last_in_order_marker {
+                    deliver(OrderedItem::Event(ReorderEvent::GapHealed));
+                    self.refresh_gap_origin(Instant::now(), &mut deliver);
                 }
             }
             return;
@@ -122,6 +149,7 @@ impl ReorderQueue {
 
         let offset = diff as usize;
         if offset < REORDER_WINDOW {
+            let now = Instant::now();
             self.ensure_slots();
             let idx = (header.sequence as usize) & (REORDER_WINDOW - 1);
             let already = self.slots[idx]
@@ -134,7 +162,13 @@ impl ReorderQueue {
                 }
                 if self.gap_origin_ts.is_none() {
                     deliver(OrderedItem::Event(ReorderEvent::GapOpened));
-                    self.gap_origin_ts = Some(self.last_in_order_ts.unwrap_or(header.timestamp));
+                    let origin_ts = if self.last_in_order_marker {
+                        header.timestamp
+                    } else {
+                        self.last_in_order_ts.unwrap_or(header.timestamp)
+                    };
+                    self.gap_origin_ts = Some(origin_ts);
+                    self.gap_opened_at = Some(now);
                 }
                 self.slots[idx] = Some(BufferedPacket { header, payload: payload.to_vec() });
             }
@@ -142,8 +176,12 @@ impl ReorderQueue {
                 .gap_origin_ts
                 .map(|gts| header.timestamp != gts && header.marker)
                 .unwrap_or(false);
-            if newer_frame_done {
-                self.force_advance_past_gap(&mut deliver);
+            let timed_out = self
+                .gap_opened_at
+                .map(|opened| now.saturating_duration_since(opened) >= REORDER_STALL_TIMEOUT)
+                .unwrap_or(false);
+            if newer_frame_done || timed_out {
+                self.force_advance_past_gap(now, &mut deliver);
             }
             return;
         }
@@ -171,42 +209,84 @@ impl ReorderQueue {
             self.buffered_count = self.buffered_count.saturating_sub(1);
             self.expected_seq = Some(exp.wrapping_add(1));
             self.last_in_order_ts = Some(pkt.header.timestamp);
+            self.last_in_order_marker = pkt.header.marker;
             deliver(OrderedItem::Owned(pkt));
         }
     }
 
-    fn force_advance_past_gap<'a, F>(&mut self, deliver: &mut F)
-    where
-        F: FnMut(OrderedItem<'a>),
-    {
-        if self.slots.is_empty() {
-            return;
+    fn has_newer_completed_frame(&self, gap_ts: u32) -> bool {
+        if self.buffered_count == 0 || self.slots.is_empty() {
+            return false;
         }
-        let Some(mut cur) = self.expected_seq else { return };
-        let mut target_seq = None;
-        let gap_ts = self.gap_origin_ts;
+        let Some(mut cur) = self.expected_seq else { return false };
         for _ in 0..REORDER_WINDOW {
             let idx = (cur as usize) & (REORDER_WINDOW - 1);
             if let Some(pkt) = &self.slots[idx] {
-                if pkt.header.sequence == cur {
-                    if gap_ts.map(|gts| pkt.header.timestamp != gts).unwrap_or(true) {
-                        target_seq = Some((cur, pkt.header.timestamp));
-                        break;
-                    }
-                    self.slots[idx] = None;
-                    self.buffered_count = self.buffered_count.saturating_sub(1);
+                if pkt.header.sequence == cur && pkt.header.timestamp != gap_ts && pkt.header.marker {
+                    return true;
                 }
             }
             cur = cur.wrapping_add(1);
         }
+        false
+    }
 
-        if let Some((next_seq, next_ts)) = target_seq {
-            deliver(OrderedItem::Gap(next_ts));
-            self.expected_seq = Some(next_seq);
-            self.drain_ready(deliver);
-            self.refresh_gap_origin(deliver);
-        } else {
-            self.clear_all();
+    fn force_advance_past_gap<'a, F>(&mut self, now: Instant, deliver: &mut F)
+    where
+        F: FnMut(OrderedItem<'a>),
+    {
+        loop {
+            if self.slots.is_empty() || self.buffered_count == 0 {
+                self.gap_origin_ts = None;
+                self.gap_opened_at = None;
+                return;
+            }
+            let Some(mut cur) = self.expected_seq else { return };
+            let mut target_seq = None;
+            let mut max_cleared: Option<(u16, u32)> = None;
+            let gap_ts = self.gap_origin_ts;
+            for _ in 0..REORDER_WINDOW {
+                let idx = (cur as usize) & (REORDER_WINDOW - 1);
+                if let Some(pkt) = &self.slots[idx] {
+                    if pkt.header.sequence == cur {
+                        if gap_ts.map(|gts| pkt.header.timestamp != gts).unwrap_or(true) {
+                            target_seq = Some((cur, pkt.header.timestamp));
+                            break;
+                        }
+                        max_cleared = Some((cur, pkt.header.timestamp));
+                        self.slots[idx] = None;
+                        self.buffered_count = self.buffered_count.saturating_sub(1);
+                    }
+                }
+                cur = cur.wrapping_add(1);
+            }
+
+            if let Some((next_seq, next_ts)) = target_seq {
+                deliver(OrderedItem::Gap(next_ts));
+                self.expected_seq = Some(next_seq);
+                self.drain_ready(deliver);
+                self.refresh_gap_origin(now, deliver);
+                if let Some(new_gap_ts) = self.gap_origin_ts {
+                    if self.has_newer_completed_frame(new_gap_ts) {
+                        continue;
+                    }
+                }
+                return;
+            } else {
+                let fallback_ts = max_cleared
+                    .map(|(_, ts)| ts)
+                    .or(gap_ts)
+                    .or(self.last_in_order_ts)
+                    .unwrap_or(0);
+                if let Some((last_seq, ts)) = max_cleared {
+                    self.expected_seq = Some(last_seq.wrapping_add(1));
+                    self.last_in_order_ts = Some(ts);
+                }
+                self.last_in_order_marker = true;
+                self.clear_all();
+                deliver(OrderedItem::Gap(fallback_ts));
+                return;
+            }
         }
     }
 
@@ -218,15 +298,17 @@ impl ReorderQueue {
         deliver(OrderedItem::Gap(header.timestamp));
         self.expected_seq = Some(header.sequence.wrapping_add(1));
         self.last_in_order_ts = Some(header.timestamp);
+        self.last_in_order_marker = header.marker;
         deliver(OrderedItem::Borrowed(header, payload));
     }
 
-    fn refresh_gap_origin<'a, F>(&mut self, deliver: &mut F)
+    fn refresh_gap_origin<'a, F>(&mut self, now: Instant, deliver: &mut F)
     where
         F: FnMut(OrderedItem<'a>),
     {
         if self.buffered_count == 0 || self.slots.is_empty() {
             self.gap_origin_ts = None;
+            self.gap_opened_at = None;
             return;
         }
         let Some(mut cur) = self.expected_seq else { return };
@@ -234,7 +316,13 @@ impl ReorderQueue {
             let idx = (cur as usize) & (REORDER_WINDOW - 1);
             if let Some(pkt) = &self.slots[idx] {
                 if pkt.header.sequence == cur {
-                    self.gap_origin_ts = Some(pkt.header.timestamp);
+                    let origin_ts = if self.last_in_order_marker {
+                        pkt.header.timestamp
+                    } else {
+                        self.last_in_order_ts.unwrap_or(pkt.header.timestamp)
+                    };
+                    self.gap_origin_ts = Some(origin_ts);
+                    self.gap_opened_at = Some(now);
                     deliver(OrderedItem::Event(ReorderEvent::GapOpened));
                     return;
                 }
@@ -242,6 +330,7 @@ impl ReorderQueue {
             cur = cur.wrapping_add(1);
         }
         self.gap_origin_ts = None;
+        self.gap_opened_at = None;
     }
 
     fn clear_all(&mut self) {
@@ -250,6 +339,7 @@ impl ReorderQueue {
         }
         self.buffered_count = 0;
         self.gap_origin_ts = None;
+        self.gap_opened_at = None;
     }
 }
 
@@ -291,6 +381,26 @@ impl H264Assembler {
     }
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
+        self.ready.pop_front()
+    }
+
+    #[inline]
+    pub fn stall_deadline(&self) -> Option<Instant> {
+        self.reorder.stall_deadline()
+    }
+
+    pub fn flush_stalled(&mut self, now: Instant) -> Option<AccessUnit> {
+        if self.reorder.stall_deadline().is_none() {
+            return self.ready.pop_front();
+        }
+        let mut reorder = std::mem::take(&mut self.reorder);
+        reorder.flush_if_stalled(now, |item| match item {
+            OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
+            OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
+            OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
+        });
+        self.reorder = reorder;
         self.ready.pop_front()
     }
 
@@ -519,6 +629,26 @@ impl HevcAssembler {
     }
 
     pub fn drain_extra(&mut self) -> Option<AccessUnit> {
+        self.ready.pop_front()
+    }
+
+    #[inline]
+    pub fn stall_deadline(&self) -> Option<Instant> {
+        self.reorder.stall_deadline()
+    }
+
+    pub fn flush_stalled(&mut self, now: Instant) -> Option<AccessUnit> {
+        if self.reorder.stall_deadline().is_none() {
+            return self.ready.pop_front();
+        }
+        let mut reorder = std::mem::take(&mut self.reorder);
+        reorder.flush_if_stalled(now, |item| match item {
+            OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
+            OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
+            OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
+        });
+        self.reorder = reorder;
         self.ready.pop_front()
     }
 
@@ -1100,6 +1230,26 @@ impl Av1Assembler {
         self.ready.pop_front()
     }
 
+    #[inline]
+    pub fn stall_deadline(&self) -> Option<Instant> {
+        self.reorder.stall_deadline()
+    }
+
+    pub fn flush_stalled(&mut self, now: Instant) -> Option<Av1AccessUnit> {
+        if self.reorder.stall_deadline().is_none() {
+            return self.ready.pop_front();
+        }
+        let mut reorder = std::mem::take(&mut self.reorder);
+        reorder.flush_if_stalled(now, |item| match item {
+            OrderedItem::Borrowed(h, p) => self.process_ordered(&h, p),
+            OrderedItem::Owned(pkt) => self.process_ordered(&pkt.header, &pkt.payload),
+            OrderedItem::Gap(next_ts) => self.on_gap(next_ts),
+            OrderedItem::Event(event) => self.reorder_stats.record(event),
+        });
+        self.reorder = reorder;
+        self.ready.pop_front()
+    }
+
     pub fn reorder_stats(&self) -> ReorderStats {
         self.reorder_stats
     }
@@ -1119,9 +1269,13 @@ impl Av1Assembler {
             return;
         }
         if let Some(ts) = self.current_ts {
-            if ts != header.timestamp && self.frame_started {
-                if let Some(done) = self.take_frame(header.timestamp) {
-                    self.ready.push_back(done);
+            if ts != header.timestamp {
+                if self.frame_started {
+                    if let Some(done) = self.take_frame(header.timestamp) {
+                        self.ready.push_back(done);
+                    }
+                } else {
+                    self.current_ts = Some(header.timestamp);
                 }
             }
         }
@@ -1458,19 +1612,206 @@ mod tests {
     }
 
     #[test]
-    fn large_reordered_idr_recovers_within_256_window() {
+    fn large_reordered_idr_recovers_within_64_window() {
+        assert_eq!(REORDER_WINDOW, 64);
         let mut a = H264Assembler::new();
         let _ = a.push(&hdr(false, 1000, 1), &[0x67, 0x42, 0x00]);
         let _ = a.push(&hdr(false, 1000, 2), &[0x68, 0xCE]);
         let _ = a.push(&hdr(false, 1000, 3), &[0x7C, 0x85, 0x01, 0x02]);
-        for seq in 5..120u16 {
+        for seq in 5..64u16 {
             assert!(a.push(&hdr(false, 1000, seq), &[0x7C, 0x05, 0xAA, 0xBB]).is_none());
         }
-        assert!(a.push(&hdr(true, 1000, 120), &[0x7C, 0x45, 0xCC]).is_none());
+        assert!(a.push(&hdr(true, 1000, 64), &[0x7C, 0x45, 0xCC]).is_none());
         assert_eq!(a.loss_drops, 0);
         let au = a.push(&hdr(false, 1000, 4), &[0x7C, 0x05, 0x03, 0x04]).expect("recovered large IDR");
         assert_eq!(a.loss_drops, 0);
         assert!(au.is_keyframe);
+    }
+
+    #[test]
+    fn first_packet_reordered_heals_without_loss_across_codecs() {
+        // H.264: T0 complete, then T1[1], T1[2, marker], T1[0]
+        {
+            let mut a = H264Assembler::new();
+            let t0 = a.push(&hdr(true, 1000, 10), &[0x41, 0x10, 0x20]).expect("T0");
+            assert_eq!(t0.timestamp, 1000);
+            assert!(a.push(&hdr(false, 2000, 12), &[0x7C, 0x05, 0xBB]).is_none());
+            assert!(a.push(&hdr(true, 2000, 13), &[0x7C, 0x45, 0xCC]).is_none());
+            assert_eq!(a.loss_drops, 0);
+            let t1 = a.push(&hdr(false, 2000, 11), &[0x7C, 0x85, 0xAA]).expect("T1 healed");
+            assert_eq!(t1.timestamp, 2000);
+            assert!(t1.is_keyframe);
+            assert_eq!(&t1.sample_data()[4..], &[0x65, 0xAA, 0xBB, 0xCC]);
+            assert_eq!(a.loss_drops, 0);
+            assert_eq!(a.reorder_stats().gaps_healed, 1);
+            assert!(a.stall_deadline().is_none());
+        }
+
+        // HEVC: T0 complete, then T1[1], T1[2, marker], T1[0]
+        {
+            let mut a = HevcAssembler::new();
+            let t0 = a.push(&hdr(true, 1000, 10), &[0x02, 0x01, 0x11]).expect("T0");
+            assert_eq!(t0.timestamp, 1000);
+            assert!(a.push(&hdr(false, 2000, 12), &[0x62, 0x01, 0x13, 0xBB]).is_none());
+            assert!(a.push(&hdr(true, 2000, 13), &[0x62, 0x01, 0x53, 0xCC]).is_none());
+            assert_eq!(a.loss_drops, 0);
+            let t1 = a.push(&hdr(false, 2000, 11), &[0x62, 0x01, 0x93, 0xAA]).expect("T1 healed");
+            assert_eq!(t1.timestamp, 2000);
+            assert!(t1.is_keyframe);
+            assert_eq!(&t1.sample_data()[4..], &[0x26, 0x01, 0xAA, 0xBB, 0xCC]);
+            assert_eq!(a.loss_drops, 0);
+            assert_eq!(a.reorder_stats().gaps_healed, 1);
+            assert!(a.stall_deadline().is_none());
+        }
+
+        // AV1: T0 complete, then T1[1], T1[2, marker], T1[0]
+        {
+            let mut a = Av1Assembler::new();
+            let t0 = a.push(&hdr(true, 1000, 10), &[0x10, 0x30, 0x30, 0x01]).expect("T0");
+            assert_eq!(t0.timestamp, 1000);
+            assert!(a.push(&hdr(false, 2000, 12), &[0xD0, 0xBB]).is_none());
+            assert!(a.push(&hdr(true, 2000, 13), &[0x90, 0xCC]).is_none());
+            assert_eq!(a.loss_drops, 0);
+            let t1 = a.push(&hdr(false, 2000, 11), &[0x58, 0x30, 0x10, 0xAA]).expect("T1 healed");
+            assert_eq!(t1.timestamp, 2000);
+            assert!(t1.is_keyframe);
+            assert_eq!(a.loss_drops, 0);
+            assert_eq!(a.reorder_stats().gaps_healed, 1);
+            assert!(a.stall_deadline().is_none());
+        }
+    }
+
+    #[test]
+    fn back_to_back_gaps_deliver_intact_buffered_idr() {
+        // H.264: T1 (missing mid-packet), T2 (missing marker), T3 (intact IDR), followed by T4
+        {
+            let mut a = H264Assembler::new();
+            assert!(a.push(&hdr(false, 1000, 1), &[0x7C, 0x81, 0x10]).is_none());
+            // seq 2 (T1 mid-packet) lost
+            assert!(a.push(&hdr(true, 1000, 3), &[0x7C, 0x41, 0x20]).is_none());
+            // T2 starts at seq 4, seq 5 (T2 marker) lost
+            assert!(a.push(&hdr(false, 2000, 4), &[0x7C, 0x81, 0x30]).is_none());
+            // T3 intact 2-packet IDR at seq 6..=7
+            assert!(a.push(&hdr(false, 3000, 6), &[0x7C, 0x85, 0xAA]).is_none());
+            let mut frames = Vec::new();
+            if let Some(au) = a.push(&hdr(true, 3000, 7), &[0x7C, 0x45, 0xBB]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            if let Some(au) = a.push(&hdr(true, 4000, 8), &[0x41, 0xCC]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            let idr = frames.iter().find(|f| f.timestamp == 3000).expect("T3 IDR must be delivered intact");
+            assert!(idr.is_keyframe);
+            assert_eq!(&idr.sample_data()[4..], &[0x65, 0xAA, 0xBB]);
+            assert!(frames.iter().any(|f| f.timestamp == 4000));
+        }
+
+        // HEVC: same back-to-back gap scenario
+        {
+            let mut a = HevcAssembler::new();
+            assert!(a.push(&hdr(false, 1000, 1), &[0x62, 0x01, 0x81, 0x10]).is_none());
+            assert!(a.push(&hdr(true, 1000, 3), &[0x62, 0x01, 0x41, 0x20]).is_none());
+            assert!(a.push(&hdr(false, 2000, 4), &[0x62, 0x01, 0x81, 0x30]).is_none());
+            assert!(a.push(&hdr(false, 3000, 6), &[0x62, 0x01, 0x93, 0xAA]).is_none());
+            let mut frames = Vec::new();
+            if let Some(au) = a.push(&hdr(true, 3000, 7), &[0x62, 0x01, 0x53, 0xBB]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            if let Some(au) = a.push(&hdr(true, 4000, 8), &[0x02, 0x01, 0xCC]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            let idr = frames.iter().find(|f| f.timestamp == 3000).expect("T3 HEVC IDR must be delivered intact");
+            assert!(idr.is_keyframe);
+            assert_eq!(&idr.sample_data()[4..], &[0x26, 0x01, 0xAA, 0xBB]);
+            assert!(frames.iter().any(|f| f.timestamp == 4000));
+        }
+
+        // AV1: same back-to-back gap scenario
+        {
+            let mut a = Av1Assembler::new();
+            assert!(a.push(&hdr(false, 1000, 1), &[0x50, 0x30, 0x30, 0x10]).is_none());
+            assert!(a.push(&hdr(true, 1000, 3), &[0x90, 0x20]).is_none());
+            assert!(a.push(&hdr(false, 2000, 4), &[0x50, 0x30, 0x30, 0x30]).is_none());
+            assert!(a.push(&hdr(false, 3000, 6), &[0x58, 0x30, 0x10, 0xAA]).is_none());
+            let mut frames = Vec::new();
+            if let Some(au) = a.push(&hdr(true, 3000, 7), &[0x90, 0xBB]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            if let Some(au) = a.push(&hdr(true, 4000, 8), &[0x10, 0x30, 0x30, 0xCC]) {
+                frames.push(au);
+            }
+            while let Some(au) = a.drain_extra() {
+                frames.push(au);
+            }
+            let idr = frames.iter().find(|f| f.timestamp == 3000).expect("T3 AV1 keyframe must be delivered intact");
+            assert!(idr.is_keyframe);
+            assert!(frames.iter().any(|f| f.timestamp == 4000));
+        }
+    }
+
+    #[test]
+    fn stall_timeout_flushes_gap_on_static_screen_silence() {
+        // H.264
+        {
+            let mut a = H264Assembler::new();
+            let _ = a.push(&hdr(false, 1000, 10), &[0x7C, 0x81, 0x01]);
+            // seq 11 lost; seq 12 (marker) arrives, then silence
+            assert!(a.push(&hdr(true, 1000, 12), &[0x7C, 0x41, 0x02]).is_none());
+            assert_eq!(a.loss_drops, 0);
+            let deadline = a.stall_deadline().expect("stall deadline armed");
+            // Before timeout: should not flush yet
+            assert!(a.flush_stalled(deadline - Duration::from_millis(1)).is_none());
+            assert_eq!(a.loss_drops, 0);
+            // At/after timeout: flushes past gap and increments loss_drops without newer marker
+            assert!(a.flush_stalled(deadline).is_none());
+            assert_eq!(a.loss_drops, 1);
+            assert!(a.stall_deadline().is_none());
+            // Recovery IDR at seq 13 arrives on in-order fast path
+            let idr = a.push(&hdr(true, 2000, 13), &[0x65, 0xAA, 0xBB]).expect("recovery IDR");
+            assert!(idr.is_keyframe);
+            assert_eq!(a.loss_drops, 1);
+        }
+
+        // HEVC
+        {
+            let mut a = HevcAssembler::new();
+            let _ = a.push(&hdr(false, 1000, 10), &[0x62, 0x01, 0x81, 0x01]);
+            assert!(a.push(&hdr(true, 1000, 12), &[0x62, 0x01, 0x41, 0x02]).is_none());
+            let deadline = a.stall_deadline().expect("stall deadline armed");
+            assert!(a.flush_stalled(deadline).is_none());
+            assert_eq!(a.loss_drops, 1);
+            let idr = a.push(&hdr(true, 2000, 13), &[0x26, 0x01, 0xAA]).expect("recovery HEVC IDR");
+            assert!(idr.is_keyframe);
+            assert_eq!(a.loss_drops, 1);
+        }
+
+        // AV1
+        {
+            let mut a = Av1Assembler::new();
+            let _ = a.push(&hdr(false, 1000, 10), &[0x50, 0x30, 0x30, 0x01]);
+            assert!(a.push(&hdr(true, 1000, 12), &[0x90, 0x02]).is_none());
+            let deadline = a.stall_deadline().expect("stall deadline armed");
+            assert!(a.flush_stalled(deadline).is_none());
+            assert_eq!(a.loss_drops, 1);
+            let idr = a.push(&hdr(true, 2000, 13), &[0x18, 0x30, 0x10, 0xAA]).expect("recovery AV1 IDR");
+            assert!(idr.is_keyframe);
+            assert_eq!(a.loss_drops, 1);
+        }
     }
 
     #[test]

@@ -1213,24 +1213,43 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     let mut recovery = LossRecovery::default();
     let mut pkt_count: u64 = 0;
 
-    while let Some(event) = track.poll().await {
+    loop {
         if inner.disconnected() {
             break;
         }
-        let pkt = match event {
-            TrackRemoteEvent::OnRtpPacket(p) => p,
-            TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnEnding => break,
-            _ => continue,
+        let stall_deadline = match &assembler {
+            Assembler::H264(a) => a.stall_deadline(),
+            Assembler::Hevc(a) => a.stall_deadline(),
+            Assembler::Av1(a) => a.stall_deadline(),
         };
-        let header = RtpHeader {
-            payload_type: pkt.header.payload_type,
-            sequence: pkt.header.sequence_number,
-            timestamp: pkt.header.timestamp,
-            marker: pkt.header.marker,
-            payload_offset: 0,
+        let packet_event = if let Some(deadline) = stall_deadline {
+            tokio::select! {
+                biased;
+                event = track.poll() => match event {
+                    Some(ev) => Some(ev),
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+            }
+        } else {
+            match track.poll().await {
+                Some(ev) => Some(ev),
+                None => break,
+            }
         };
-        let payload: &[u8] = &pkt.payload;
-        pkt_count += 1;
+        if inner.disconnected() {
+            break;
+        }
+
+        let rtp_pkt = match packet_event {
+            Some(TrackRemoteEvent::OnRtpPacket(p)) => {
+                pkt_count += 1;
+                Some(p)
+            }
+            Some(TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnEnding) => break,
+            Some(_) => continue,
+            None => None,
+        };
 
         if inner.slot.force_reset.swap(false, Ordering::Relaxed) {
             last_errors_seen = inner.slot.decode_errors.load(Ordering::Relaxed);
@@ -1243,9 +1262,23 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
         }
         last_errors_seen = errs;
 
+        let packet_parts = rtp_pkt.as_ref().map(|pkt| {
+            let header = RtpHeader {
+                payload_type: pkt.header.payload_type,
+                sequence: pkt.header.sequence_number,
+                timestamp: pkt.header.timestamp,
+                marker: pkt.header.marker,
+                payload_offset: 0,
+            };
+            (header, pkt.payload.as_ref())
+        });
+
         match &mut assembler {
             Assembler::H264(a) => {
-                let first = a.push(&header, payload);
+                let first = match packet_parts {
+                    Some((header, payload)) => a.push(&header, payload),
+                    None => a.flush_stalled(Instant::now()),
+                };
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
                     recovery.on_loss(Instant::now());
@@ -1288,7 +1321,10 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 }
             }
             Assembler::Hevc(a) => {
-                let first = a.push(&header, payload);
+                let first = match packet_parts {
+                    Some((header, payload)) => a.push(&header, payload),
+                    None => a.flush_stalled(Instant::now()),
+                };
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
                     recovery.on_loss(Instant::now());
@@ -1332,7 +1368,10 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
                 }
             }
             Assembler::Av1(a) => {
-                let first = a.push(&header, payload);
+                let first = match packet_parts {
+                    Some((header, payload)) => a.push(&header, payload),
+                    None => a.flush_stalled(Instant::now()),
+                };
                 if a.loss_drops > last_loss_seen {
                     last_loss_seen = a.loss_drops;
                     recovery.on_loss(Instant::now());
