@@ -2909,6 +2909,10 @@ mod platform_view {
             self.overlay_mode_active = active;
         }
 
+        pub fn overlay_mode_active(&self) -> bool {
+            self.overlay_mode_active
+        }
+
         pub fn resize(&mut self, phys_width: u32, phys_height: u32, scale: f64) {
             let lw = phys_width as f64 / scale.max(0.5);
             let lh = phys_height as f64 / scale.max(0.5);
@@ -2923,7 +2927,6 @@ mod platform_view {
                     let _: () = msg_send![layer_obj, setFrame: frame];
                     let _: () = msg_send![layer_obj, setContentsScale: scale];
                 }
-                Self::apply_drawable_size(self.layer_ptr, phys_width, phys_height);
                 self.layout_overlays(lw, lh);
             });
         }
@@ -3440,6 +3443,10 @@ mod platform_view {
             0
         }
 
+        pub fn overlay_mode_active(&self) -> bool {
+            false
+        }
+
         pub fn resize(&mut self, _phys_width: u32, _phys_height: u32, _scale: f64) {}
 
         pub fn set_layout_state(&mut self, _state: OverlayLayoutState) {}
@@ -3512,6 +3519,20 @@ impl StreamPresenter {
     fn set_preferred_hz(&self, hz: f32) {
         if let StreamPresenter::Vsync(v) = self {
             v.set_preferred_hz(hz);
+        }
+    }
+
+    fn set_drawable_size(&self, width: u32, height: u32) {
+        match self {
+            StreamPresenter::Immediate(p) => p.set_drawable_size(width, height),
+            StreamPresenter::Vsync(v) => v.set_drawable_size(width, height),
+        }
+    }
+
+    fn with_layer_paused<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self {
+            StreamPresenter::Immediate(p) => p.with_layer_paused(f),
+            StreamPresenter::Vsync(v) => v.with_layer_paused(f),
         }
     }
 
@@ -3635,6 +3656,28 @@ impl StreamingUi {
             self.overlay_state.dropdown_item_count = items.len();
             self.platform_view.set_audio_dropdown_items(&items);
             self.platform_view.set_layout_state(self.overlay_state);
+        }
+    }
+
+    fn set_session_overlay_visible(&mut self, visible: bool) {
+        let target_overlay_mode = visible || self.inactivity_overlay_visible;
+        if self.platform_view.overlay_mode_active() != target_overlay_mode {
+            self.presenter.with_layer_paused(|| {
+                self.platform_view.set_session_overlay_visible(visible);
+            });
+        } else {
+            self.platform_view.set_session_overlay_visible(visible);
+        }
+    }
+
+    fn set_inactivity_overlay(&mut self, remaining_secs: Option<u64>) {
+        let target_overlay_mode = remaining_secs.is_some() || self.session_overlay_open;
+        if self.platform_view.overlay_mode_active() != target_overlay_mode {
+            self.presenter.with_layer_paused(|| {
+                self.platform_view.set_inactivity_overlay(remaining_secs);
+            });
+        } else {
+            self.platform_view.set_inactivity_overlay(remaining_secs);
         }
     }
 }
@@ -4071,7 +4114,7 @@ impl App {
                 );
                 st.platform_view.set_layout_state(st.overlay_state);
             }
-            st.platform_view.set_session_overlay_visible(open);
+            st.set_session_overlay_visible(open);
         }
         self.sync_cursor_grab_and_shape(event_loop, true);
     }
@@ -4340,7 +4383,7 @@ impl App {
                 if let Some(st) = self.streaming.as_mut() {
                     st.inactivity_overlay_visible = false;
                     st.last_inactivity_secs = None;
-                    st.platform_view.set_inactivity_overlay(None);
+                    st.set_inactivity_overlay(None);
                 }
                 self.sync_cursor_grab_and_shape(event_loop, true);
             }
@@ -4533,7 +4576,7 @@ impl App {
                 st.inactivity_overlay_visible = true;
                 if st.last_inactivity_secs != Some(rem) || !was_visible {
                     st.last_inactivity_secs = Some(rem);
-                    st.platform_view.set_inactivity_overlay(Some(rem));
+                    st.set_inactivity_overlay(Some(rem));
                 }
                 if !was_visible {
                     st.kb_mouse.release_all(&st.parts.input);
@@ -4545,7 +4588,7 @@ impl App {
             } else if st.inactivity_overlay_visible {
                 st.inactivity_overlay_visible = false;
                 st.last_inactivity_secs = None;
-                st.platform_view.set_inactivity_overlay(None);
+                st.set_inactivity_overlay(None);
                 cursor_resync_needed = true;
             }
         }
@@ -4976,7 +5019,10 @@ impl App {
                     st.window_scale = scale;
                     st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
-                    st.platform_view.resize(size.width, size.height, scale);
+                    st.presenter.set_drawable_size(size.width, size.height);
+                    st.presenter.with_layer_paused(|| {
+                        st.platform_view.resize(size.width, size.height, scale);
+                    });
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -4987,7 +5033,10 @@ impl App {
                     st.window_scale = scale;
                     st.presenter.set_hud_scale(scale as f32);
                     st.presenter.set_preferred_hz(screen_max_refresh_hz(&window));
-                    st.platform_view.resize(size.width, size.height, scale);
+                    st.presenter.set_drawable_size(size.width, size.height);
+                    st.presenter.with_layer_paused(|| {
+                        st.platform_view.resize(size.width, size.height, scale);
+                    });
                 }
             }
             WindowEvent::KeyboardInput { event: key_event, .. } => {
