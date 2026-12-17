@@ -337,6 +337,26 @@ pub enum CodecKind {
     Av1,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VtPropertyStatuses {
+    pub real_time: OSStatus,
+    pub output_pool_min_buffers: OSStatus,
+}
+
+impl VtPropertyStatuses {
+    pub fn warnings(&self) -> impl Iterator<Item = (&'static str, OSStatus)> {
+        [
+            ("kVTDecompressionPropertyKey_RealTime", self.real_time),
+            (
+                "kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount",
+                self.output_pool_min_buffers,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, status)| *status != OK)
+    }
+}
+
 #[derive(Debug)]
 pub enum VtError {
     FormatDescription(OSStatus),
@@ -433,6 +453,7 @@ mod imp {
         pub slot: Arc<FrameSlot>,
         pub codec: CodecKind,
         frame_counter: i64,
+        property_statuses: VtPropertyStatuses,
         _callback_record: Box<VTDecompressionOutputCallbackStruct>,
     }
 
@@ -440,41 +461,35 @@ mod imp {
 
     fn pixel_buffer_attributes() -> CFDictionaryRef {
         unsafe {
-            let fmt_key = cf_string("PixelFormatType");
             let f0 = cf_number_u32(PIXEL_FORMAT_NV12_VIDEO);
             let f1 = cf_number_u32(PIXEL_FORMAT_NV12_FULL);
             let f2 = cf_number_u32(PIXEL_FORMAT_P010_VIDEO);
             let f3 = cf_number_u32(PIXEL_FORMAT_P010_FULL);
             let fmt_arr = make_array(&[f0, f1, f2, f3]);
-            let iosurf_key = cf_string("IOSurfaceProperties");
             let iosurf_val = empty_dict();
-            let metal_key = cf_string("MetalCompatibility");
             let pairs: [(CFStringRef, CFTypeRef); 3] = [
-                (fmt_key, fmt_arr),
-                (iosurf_key, iosurf_val),
-                (metal_key, kCFBooleanTrue),
+                (kCVPixelBufferPixelFormatTypeKey, fmt_arr),
+                (kCVPixelBufferIOSurfacePropertiesKey, iosurf_val),
+                (kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue),
             ];
             let dict = make_dict(&pairs);
-            release(fmt_key);
             release(f0);
             release(f1);
             release(f2);
             release(f3);
             release(fmt_arr);
-            release(iosurf_key);
             release(iosurf_val);
-            release(metal_key);
             dict
         }
     }
 
     fn decoder_specification() -> CFDictionaryRef {
         unsafe {
-            let hw_key = cf_string("EnableHardwareAcceleratedVideoDecoder");
-            let pairs: [(CFStringRef, CFTypeRef); 1] = [(hw_key, kCFBooleanTrue)];
-            let dict = make_dict(&pairs);
-            release(hw_key);
-            dict
+            let pairs: [(CFStringRef, CFTypeRef); 1] = [(
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                kCFBooleanTrue,
+            )];
+            make_dict(&pairs)
         }
     }
 
@@ -609,17 +624,21 @@ mod imp {
                 release(format_desc.cast());
                 return Err(VtError::SessionCreate(status));
             }
-            unsafe {
-                let _ = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            let property_statuses = unsafe {
+                let real_time = VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
                 // WHY: pre-size output IOSurface pool to cover Metal retention + FrameSlot + in-flight decode at 120 FPS.
                 let min_pool = cf_number_i32(6);
-                let _ = VTSessionSetProperty(
+                let output_pool_min_buffers = VTSessionSetProperty(
                     session,
                     kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
                     min_pool,
                 );
                 release(min_pool);
-            }
+                VtPropertyStatuses {
+                    real_time,
+                    output_pool_min_buffers,
+                }
+            };
             Ok(Self {
                 session,
                 format_desc,
@@ -627,8 +646,13 @@ mod imp {
                 slot,
                 codec,
                 frame_counter: 0,
+                property_statuses,
                 _callback_record: callback_struct,
             })
+        }
+
+        pub fn property_statuses(&self) -> VtPropertyStatuses {
+            self.property_statuses
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
@@ -649,10 +673,11 @@ mod imp {
                 let sample = make_sample_buffer(sample_data, self.format_desc, pts_90k)?;
                 let mut info_flags: u32 = 0;
                 let status = unsafe {
+                    // WHY: vt-decode already runs on a dedicated thread; synchronous decode avoids hidden internal VT queuing.
                     VTDecompressionSessionDecodeFrame(
                         self.session,
                         sample,
-                        VT_DECODE_ASYNC,
+                        0,
                         ptr::null_mut(),
                         &mut info_flags,
                     )
@@ -676,6 +701,8 @@ mod imp {
     impl Drop for VtDecoder {
         fn drop(&mut self) {
             unsafe {
+                // WHY: drain pending callbacks before invalidating so CallbackContext cannot be freed mid-callback.
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
             }
             release(self.session.cast());
@@ -777,6 +804,10 @@ mod imp {
         }
 
         pub fn wait_for_pending(&mut self) {}
+
+        pub fn property_statuses(&self) -> VtPropertyStatuses {
+            VtPropertyStatuses::default()
+        }
     }
 }
 
@@ -879,5 +910,62 @@ mod tests {
         slot.set_occluded(false);
         let latest = slot.take_latest_if_visible().expect("newest frame on resume");
         assert_eq!(latest.width, 2560);
+    }
+
+    #[test]
+    fn property_statuses_report_only_non_zero_errors() {
+        let ok = VtPropertyStatuses::default();
+        assert_eq!(ok.warnings().count(), 0);
+
+        let rt_err = VtPropertyStatuses {
+            real_time: -12900,
+            output_pool_min_buffers: OK,
+        };
+        let rt_warnings: Vec<_> = rt_err.warnings().collect();
+        assert_eq!(rt_warnings, vec![("kVTDecompressionPropertyKey_RealTime", -12900)]);
+
+        let both_err = VtPropertyStatuses {
+            real_time: -12900,
+            output_pool_min_buffers: -12901,
+        };
+        let both_warnings: Vec<_> = both_err.warnings().collect();
+        assert_eq!(
+            both_warnings,
+            vec![
+                ("kVTDecompressionPropertyKey_RealTime", -12900),
+                ("kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount", -12901),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rapid_drop_and_recreate_under_active_decode() {
+        // Minimal H.264 Baseline 16x16 SPS, PPS, and 1-macroblock I_PCM IDR slice (AVCC length-prefixed).
+        const SPS: &[u8] = &[0x67, 0x42, 0x80, 0x0a, 0xda, 0x71];
+        const PPS: &[u8] = &[0x68, 0xce, 0x38, 0x80];
+
+        let mut idr_avcc = Vec::with_capacity(4 + 390);
+        idr_avcc.extend_from_slice(&390u32.to_be_bytes());
+        idr_avcc.extend_from_slice(&[0x65, 0x88, 0x84, 0x86, 0x80]);
+        idr_avcc.resize(idr_avcc.len() + 384, 0x80);
+        idr_avcc.push(0x80);
+
+        for i in 0..50 {
+            let slot = FrameSlot::new();
+            let mut decoder = VtDecoder::new_h264(SPS, PPS, slot.clone()).expect("create H.264 VT session");
+            assert_eq!(decoder.dimensions(), (16, 16));
+            decoder.decode(&idr_avcc).expect("decode minimal IDR");
+            decoder.decode(&idr_avcc).expect("decode second IDR");
+            // Drop immediately without calling wait_for_pending() to stress Drop teardown ordering.
+            drop(decoder);
+            assert!(
+                slot.decoded.load(Ordering::Relaxed) >= 1,
+                "iteration {i}: expected at least one decoded frame"
+            );
+            if let Some(frame) = slot.take_latest() {
+                release_frame(&frame);
+            }
+        }
     }
 }
