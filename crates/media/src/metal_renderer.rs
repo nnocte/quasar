@@ -3,26 +3,98 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const VSYNC_PHASE_THRESHOLD_FACTOR: f64 = 0.40;
+const VSYNC_PHASE_BUCKET_MARGIN: f64 = 0.40;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lag_bucket(lag_s: f64, refresh_interval_s: f64) -> u32 {
+    if !lag_s.is_finite() || !refresh_interval_s.is_finite() || refresh_interval_s <= 0.0 || lag_s <= 0.0 {
+        return 0;
+    }
+    let ratio = lag_s / refresh_interval_s;
+    if ratio <= VSYNC_PHASE_BUCKET_MARGIN {
+        0
+    } else {
+        ((ratio - VSYNC_PHASE_BUCKET_MARGIN).floor() as u32).saturating_add(1)
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn update_refresh_interval(
+    current_s: f64,
+    frame_dt_hint: Option<f64>,
+    prev_target_ts: &mut f64,
+    target_ts: f64,
+) -> f64 {
+    let prev = *prev_target_ts;
+    *prev_target_ts = target_ts;
+    if let Some(hint) = frame_dt_hint {
+        if (0.002..=0.034).contains(&hint) {
+            return current_s * 0.8 + hint * 0.2;
+        }
+    }
+    if prev > 0.0 {
+        let dt = target_ts - prev;
+        // WHY: reject >=1.5x intervals so SkipTick or missed callbacks never inflate refresh_interval_s.
+        if (0.002..=0.034).contains(&dt) && dt <= current_s * 1.5 {
+            return current_s * 0.8 + dt * 0.2;
+        }
+    }
+    current_s
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn vsync_submit_margin_s(refresh_interval_s: f64, margin_bump_s: f64) -> f64 {
+    // WHY: empirically calibrated on Apple Silicon — ~4.0 ms at 60 Hz retains >=2.8 ms commit headroom while cutting missed-tick jumps vs 6.0 ms.
+    let base = (refresh_interval_s * 0.24).clamp(0.0024, 0.0042);
+    (base + margin_bump_s.clamp(0.0, 0.0020)).min(refresh_interval_s * 0.38)
+}
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct PhaseMonitor {
+    floor_bucket: AtomicU32,
     excess_depth: AtomicU32,
     locked_ok: AtomicBool,
+    calibrated_bucket: AtomicU32,
+    late_slip: AtomicBool,
+    last_lag_us: AtomicU32,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl PhaseMonitor {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            floor_bucket: AtomicU32::new(0),
             excess_depth: AtomicU32::new(0),
             locked_ok: AtomicBool::new(false),
+            calibrated_bucket: AtomicU32::new(u32::MAX),
+            late_slip: AtomicBool::new(false),
+            last_lag_us: AtomicU32::new(0),
         })
     }
 
-    fn record(&self, lag_s: f64, threshold_s: f64) {
-        if lag_s > threshold_s {
+    fn record(&self, lag_s: f64, refresh_interval_s: f64, is_calibration: bool, was_late_commit: bool) {
+        let bucket = lag_bucket(lag_s, refresh_interval_s);
+        let lag_us = (lag_s.max(0.0) * 1e6).min(u32::MAX as f64) as u32;
+        self.last_lag_us.store(lag_us, Ordering::Relaxed);
+        if is_calibration {
+            // WHY: macOS CADisplayLink + displaySyncEnabled floors at bucket 1 (+16.7 ms) on current Apple Silicon; cap floor at 1 so >=2-frame slips always heal.
+            let floor = bucket.min(1);
+            self.floor_bucket.store(floor, Ordering::Release);
+            self.calibrated_bucket.store(bucket, Ordering::Release);
+            if bucket > floor {
+                self.excess_depth.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.excess_depth.store(0, Ordering::Relaxed);
+                self.locked_ok.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let floor = self.floor_bucket.load(Ordering::Acquire);
+        if bucket > floor {
             self.excess_depth.fetch_add(1, Ordering::Relaxed);
+            if was_late_commit {
+                self.late_slip.store(true, Ordering::Relaxed);
+            }
         } else {
             self.excess_depth.store(0, Ordering::Relaxed);
             self.locked_ok.store(true, Ordering::Relaxed);
@@ -35,9 +107,9 @@ impl PhaseMonitor {
 enum PhaseStep {
     SkipTick,
     Present {
-        #[allow(dead_code)]
         anchor_early: bool,
         probe: bool,
+        is_calibration: bool,
     },
 }
 
@@ -48,9 +120,15 @@ struct PhaseController {
     attempts: u32,
     probe_countdown: u32,
     steady: bool,
+    calibrated: bool,
+    calibration_sent: bool,
+    calibration_wait: u32,
+    floor_bucket: u32,
+    margin_bump_s: f64,
     anchor_early_ticks: u32,
     was_occluded: bool,
     last_drawable_size: (u64, u64),
+    logged_floor: Option<u32>,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -58,13 +136,19 @@ impl PhaseController {
     fn new() -> Self {
         Self {
             monitor: PhaseMonitor::new(),
-            cooldown: 20,
+            cooldown: 15,
             attempts: 0,
             probe_countdown: 0,
             steady: false,
+            calibrated: false,
+            calibration_sent: false,
+            calibration_wait: 0,
+            floor_bucket: 0,
+            margin_bump_s: 0.0,
             anchor_early_ticks: 3,
             was_occluded: false,
             last_drawable_size: (0, 0),
+            logged_floor: None,
         }
     }
 
@@ -72,10 +156,24 @@ impl PhaseController {
         self.attempts = 0;
         self.cooldown = cooldown;
         self.steady = false;
+        self.calibrated = false;
+        self.calibration_sent = false;
+        self.calibration_wait = 0;
+        self.floor_bucket = 0;
+        self.margin_bump_s = 0.0;
         self.probe_countdown = 0;
+        self.monitor.floor_bucket.store(0, Ordering::Release);
         self.monitor.excess_depth.store(0, Ordering::Relaxed);
         self.monitor.locked_ok.store(false, Ordering::Relaxed);
+        self.monitor.calibrated_bucket.store(u32::MAX, Ordering::Release);
+        self.monitor.late_slip.store(false, Ordering::Relaxed);
         self.anchor_early_ticks = 3;
+    }
+
+    fn request_probe_soon(&mut self) {
+        if self.calibrated && self.cooldown == 0 {
+            self.probe_countdown = 0;
+        }
     }
 
     fn step(&mut self, cur_ds: (u64, u64)) -> PhaseStep {
@@ -87,6 +185,18 @@ impl PhaseController {
             self.rearm(15);
         }
         self.last_drawable_size = cur_ds;
+
+        let cal = self.monitor.calibrated_bucket.swap(u32::MAX, Ordering::AcqRel);
+        if cal != u32::MAX {
+            self.calibrated = true;
+            self.calibration_sent = false;
+            self.calibration_wait = 0;
+            self.floor_bucket = cal.min(1);
+        }
+
+        if self.monitor.late_slip.swap(false, Ordering::AcqRel) {
+            self.margin_bump_s = (self.margin_bump_s + 0.0005).min(0.0020);
+        }
 
         if self.monitor.locked_ok.swap(false, Ordering::Relaxed) {
             self.attempts = 0;
@@ -103,19 +213,46 @@ impl PhaseController {
             if self.cooldown == 0 {
                 self.monitor.excess_depth.store(0, Ordering::Relaxed);
                 self.probe_countdown = 0;
+                if self.attempts >= 3 {
+                    self.attempts = 0;
+                    self.calibrated = false;
+                    self.calibration_sent = false;
+                }
             }
+        } else if !self.calibrated {
+            if !self.calibration_sent {
+                return PhaseStep::Present {
+                    anchor_early: true,
+                    probe: true,
+                    is_calibration: true,
+                };
+            }
+            if self.calibration_wait > 0 {
+                self.calibration_wait -= 1;
+                return PhaseStep::Present {
+                    anchor_early: self.anchor_early_ticks > 0,
+                    probe: false,
+                    is_calibration: false,
+                };
+            }
+            self.calibration_sent = false;
+            return PhaseStep::Present {
+                anchor_early: true,
+                probe: true,
+                is_calibration: true,
+            };
         } else if excess >= 2 && self.attempts < 3 {
-            // WHY: draining 1 queued drawable and anchoring the next tick early snaps CAMetalLayer from 2-frame-ahead (+1 VSync) back to 1-frame-ahead scanout (~16.7 ms lower latency at 60 Hz).
+            // WHY: draining 1 queued drawable and anchoring the next ticks early snaps CAMetalLayer back to floor-bucket scanout (~16.7 ms lower latency at 60 Hz).
             self.monitor.excess_depth.store(0, Ordering::Relaxed);
-            self.cooldown = 45;
             self.attempts += 1;
+            self.cooldown = if self.attempts >= 3 { 180 } else { 30 };
             self.steady = false;
             self.probe_countdown = 0;
-            self.anchor_early_ticks = 1;
+            self.anchor_early_ticks = 2;
             return PhaseStep::SkipTick;
         }
 
-        let probe = if self.cooldown > 0 {
+        let probe = if self.cooldown > 0 || !self.calibrated {
             false
         } else if !self.steady && self.attempts < 3 {
             true
@@ -130,13 +267,30 @@ impl PhaseController {
         PhaseStep::Present {
             anchor_early: self.anchor_early_ticks > 0,
             probe,
+            is_calibration: false,
         }
     }
 
-    fn note_presented(&mut self) {
+    fn note_presented(&mut self, is_calibration: bool) {
         if self.anchor_early_ticks > 0 {
             self.anchor_early_ticks -= 1;
         }
+        if is_calibration {
+            self.calibration_sent = true;
+            self.calibration_wait = 6;
+        }
+    }
+
+    fn take_lock_log(&mut self) -> Option<(u32, f64)> {
+        if !self.calibrated || !self.steady {
+            return None;
+        }
+        if self.logged_floor == Some(self.floor_bucket) {
+            return None;
+        }
+        self.logged_floor = Some(self.floor_bucket);
+        let lag_ms = self.monitor.last_lag_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        Some((self.floor_bucket, lag_ms))
     }
 }
 
@@ -1229,6 +1383,8 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
         applied_hz_gen: u64,
         prev_target_ts: f64,
         refresh_interval_s: f64,
+        ema_pushed: f64,
+        high_rate_mode: bool,
         present_ms_ema: Option<f64>,
         present_error_logged: bool,
         phase: PhaseController,
@@ -1246,21 +1402,41 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
         }
 
-        fn next_frame_for_vblank(&mut self, now_ca: f64, target_ts: f64) -> Option<DecodedFrame> {
-            if self.prev_target_ts > 0.0 {
-                let dt = target_ts - self.prev_target_ts;
-                if (0.002..=0.034).contains(&dt) {
-                    self.refresh_interval_s = self.refresh_interval_s * 0.8 + dt * 0.2;
+        fn next_frame_for_vblank(
+            &mut self,
+            now_ca: f64,
+            target_ts: f64,
+            frame_dt_hint: Option<f64>,
+            anchor_early: bool,
+        ) -> (Option<DecodedFrame>, f64) {
+            self.refresh_interval_s = update_refresh_interval(
+                self.refresh_interval_s,
+                frame_dt_hint,
+                &mut self.prev_target_ts,
+                target_ts,
+            );
+
+            let margin = vsync_submit_margin_s(self.refresh_interval_s, self.phase.margin_bump_s);
+            let effective_margin = if anchor_early {
+                (self.refresh_interval_s * 0.55).max(margin)
+            } else {
+                margin
+            };
+            let wait_s = (target_ts - effective_margin - now_ca).max(0.0);
+            let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
+            let late_latch = self.high_rate_mode && !anchor_early;
+            self.slot.set_vsync_late_latch(late_latch);
+
+            let (frame, pushed) = self.slot.take_for_vsync(deadline, late_latch, &self.stop);
+            if frame.is_some() || pushed > 0 {
+                self.ema_pushed = self.ema_pushed * 0.94 + (pushed as f64) * 0.06;
+                if !self.high_rate_mode && self.ema_pushed > 1.30 {
+                    self.high_rate_mode = true;
+                } else if self.high_rate_mode && self.ema_pushed < 1.05 {
+                    self.high_rate_mode = false;
                 }
             }
-            self.prev_target_ts = target_ts;
-
-            let margin = (self.refresh_interval_s * 0.36)
-                .clamp(0.0028, 0.0060)
-                .min(self.refresh_interval_s * 0.42);
-            let wait_s = (target_ts - margin - now_ca).max(0.0);
-            let deadline = Instant::now() + Duration::from_secs_f64(wait_s);
-            self.slot.take_for_vsync(deadline, &self.stop)
+            (frame, margin)
         }
 
         fn record_presented(&mut self, frame: &DecodedFrame) {
@@ -1295,7 +1471,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 self.applied_hz_gen = hz_gen;
                 let pref = f32::from_bits(self.shared.preferred_hz_bits.load(Ordering::Acquire)).clamp(60.0, 360.0);
                 link.setPreferredFrameRateRange(CAFrameRateRange {
-                    minimum: 60.0f32.min(pref),
+                    minimum: pref,
                     maximum: pref,
                     preferred: pref,
                 });
@@ -1303,7 +1479,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = update.targetTimestamp();
-            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
+            let (Some(frame), _) = self.next_frame_for_vblank(now_ca, target_ts, None, false) else {
                 return;
             };
             if self.stop.load(Ordering::Acquire) {
@@ -1354,7 +1530,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 self.applied_hz_gen = hz_gen;
                 let pref = f32::from_bits(self.shared.preferred_hz_bits.load(Ordering::Acquire)).clamp(60.0, 360.0);
                 link.setPreferredFrameRateRange(CAFrameRateRange {
-                    minimum: 60.0f32.min(pref),
+                    minimum: pref,
                     maximum: pref,
                     preferred: pref,
                 });
@@ -1374,14 +1550,48 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 }
                 self.renderer.layer.drawable_size()
             };
-            let should_probe = match self.phase.step((ds.width.to_bits(), ds.height.to_bits())) {
-                PhaseStep::SkipTick => return,
-                PhaseStep::Present { probe, .. } => probe,
-            };
+            let (anchor_early, should_probe, is_calibration) =
+                match self.phase.step((ds.width.to_bits(), ds.height.to_bits())) {
+                    PhaseStep::SkipTick => {
+                        let target_ts = link.targetTimestamp();
+                        let link_dt = target_ts - link.timestamp();
+                        let hint = if (0.002..=0.034).contains(&link_dt) {
+                            Some(link_dt)
+                        } else {
+                            Some(link.duration())
+                        };
+                        self.refresh_interval_s = update_refresh_interval(
+                            self.refresh_interval_s,
+                            hint,
+                            &mut self.prev_target_ts,
+                            target_ts,
+                        );
+                        eprintln!(
+                            "[present] vsync phase heal SkipTick (attempt={} floor_bucket={} margin_ms={:.2})",
+                            self.phase.attempts,
+                            self.phase.floor_bucket,
+                            vsync_submit_margin_s(self.refresh_interval_s, self.phase.margin_bump_s) * 1000.0
+                        );
+                        return;
+                    }
+                    PhaseStep::Present {
+                        anchor_early,
+                        probe,
+                        is_calibration,
+                    } => (anchor_early, probe, is_calibration),
+                };
 
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = link.targetTimestamp();
-            let Some(frame) = self.next_frame_for_vblank(now_ca, target_ts) else {
+            let link_dt = target_ts - link.timestamp();
+            let frame_dt_hint = if (0.002..=0.034).contains(&link_dt) {
+                Some(link_dt)
+            } else {
+                Some(link.duration())
+            };
+            let (Some(mut frame), margin) =
+                self.next_frame_for_vblank(now_ca, target_ts, frame_dt_hint, anchor_early)
+            else {
                 return;
             };
             if self.stop.load(Ordering::Acquire) {
@@ -1404,18 +1614,28 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 if let Some((w, h)) = self.shared.take_pending_drawable_size() {
                     self.renderer.apply_drawable_size(w, h);
                 }
+                let nd_start = Instant::now();
                 if let Some(drawable) = self.renderer.layer.next_drawable() {
+                    if nd_start.elapsed() > Duration::from_micros(1500) {
+                        self.phase.request_probe_soon();
+                    }
+                    if let Some(newer) = self.slot.take_latest_vsync_nonblocking() {
+                        let stale = std::mem::replace(&mut frame, newer);
+                        release_frame(&stale);
+                    }
                     let drawable_ptr = drawable as *const MetalDrawableRef;
                     if should_probe {
                         let monitor = self.phase.monitor.clone();
-                        let threshold_s = self.refresh_interval_s * VSYNC_PHASE_THRESHOLD_FACTOR;
+                        let refresh_interval_s = self.refresh_interval_s;
+                        let commit_ca = unsafe { CACurrentMediaTime() };
+                        let was_late_commit = !anchor_early && (target_ts - commit_ca) < (margin + 0.0015);
                         let handler = block2::RcBlock::new(move |dr: *mut AnyObject| {
                             if dr.is_null() {
                                 return;
                             }
                             let pt: f64 = unsafe { msg_send![dr, presentedTime] };
                             if pt > 0.0 {
-                                monitor.record(pt - target_ts, threshold_s);
+                                monitor.record(pt - target_ts, refresh_interval_s, is_calibration, was_late_commit);
                             }
                         });
                         unsafe {
@@ -1434,7 +1654,15 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             if let Some(res) = present_res {
                 match res {
                     Ok(()) => {
-                        self.phase.note_presented();
+                        self.phase.note_presented(is_calibration);
+                        if let Some((floor_bucket, lag_ms)) = self.phase.take_lock_log() {
+                            eprintln!(
+                                "[present] vsync phase locked floor_bucket={floor_bucket} lag_ms={lag_ms:.2} refresh_ms={:.2} margin_ms={:.2} high_rate={}",
+                                self.refresh_interval_s * 1000.0,
+                                margin * 1000.0,
+                                self.high_rate_mode
+                            );
+                        }
                         self.record_presented(&frame);
                     }
                     Err(e) => {
@@ -1561,7 +1789,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             let pref = preferred_hz.clamp(60.0, 360.0);
             link.setPreferredFrameLatency(1.0);
             link.setPreferredFrameRateRange(CAFrameRateRange {
-                minimum: 60.0f32.min(pref),
+                minimum: pref,
                 maximum: pref,
                 preferred: pref,
             });
@@ -1669,7 +1897,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             }
             let now_ca = unsafe { CACurrentMediaTime() };
             let target_ts = now_ca + period_s * 0.78;
-            let Some(frame) = state.next_frame_for_vblank(now_ca, target_ts) else {
+            let (Some(mut frame), _) = state.next_frame_for_vblank(now_ca, target_ts, Some(period_s), false) else {
                 continue;
             };
             if state.stop.load(Ordering::Acquire) {
@@ -1688,6 +1916,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                     state.renderer.apply_drawable_size(w, h);
                 }
                 if let Some(drawable) = state.renderer.layer.next_drawable() {
+                    if let Some(newer) = state.slot.take_latest_vsync_nonblocking() {
+                        let stale = std::mem::replace(&mut frame, newer);
+                        release_frame(&stale);
+                    }
                     let drawable_ptr = drawable as *const MetalDrawableRef;
                     Some(
                         state
@@ -1762,6 +1994,8 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 applied_hz_gen: 0,
                 prev_target_ts: 0.0,
                 refresh_interval_s: 1.0 / hz as f64,
+                ema_pushed: 1.0,
+                high_rate_mode: false,
                 present_ms_ema: None,
                 present_error_logged: false,
                 phase: PhaseController::new(),
@@ -1783,7 +2017,7 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                             msg_send![win, displayLinkWithTarget: &*target, selector: sel!(onTick:)];
                         let link = link?;
                         link.setPreferredFrameRateRange(CAFrameRateRange {
-                            minimum: 60.0f32.min(hz),
+                            minimum: hz,
                             maximum: hz,
                             preferred: hz,
                         });
@@ -1798,13 +2032,16 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                     let link = unsafe { Retained::from_raw(link_raw as *mut CADisplayLink) };
                     let target = unsafe { Retained::from_raw(target_raw as *mut CaDisplayLinkTarget) };
                     if let (Some(link), Some(target)) = (link, target) {
+                        eprintln!("[present] vsync backend=CADisplayLink hz={hz:.1}");
                         run_ca_display_link_loop(state, link, target, rl_slot);
                         return;
                     }
                 }
                 if AnyClass::get(c"CAMetalDisplayLink").is_some() {
+                    eprintln!("[present] vsync backend=CAMetalDisplayLink hz={hz:.1}");
                     run_metal_display_link_loop(*state, rl_slot, hz);
                 } else {
+                    eprintln!("[present] vsync backend=CVDisplayLink hz={hz:.1}");
                     run_cv_display_link_loop(*state);
                 }
             }) {
@@ -2260,67 +2497,190 @@ mod tests {
     }
 
     #[test]
-    fn vsync_phase_controller_heals_throttles_caps_and_rearms() {
+    fn vsync_phase_controller_calibrates_floor_heals_backs_off_and_rearms() {
         let mut pc = PhaseController::new();
         let ds1 = (2624.0f64.to_bits(), 1640.0f64.to_bits());
         let ds2 = (1920.0f64.to_bits(), 1080.0f64.to_bits());
         let refresh_interval_s = 1.0 / 60.0;
-        let threshold_s = refresh_interval_s * VSYNC_PHASE_THRESHOLD_FACTOR;
-        let healthy_delta_s = 0.0005;
-        let slipped_delta_s = refresh_interval_s;
 
-        for _ in 0..19 {
+        assert_eq!(lag_bucket(0.0005, refresh_interval_s), 0);
+        assert_eq!(lag_bucket(0.0167, refresh_interval_s), 1);
+        assert_eq!(lag_bucket(0.0334, refresh_interval_s), 2);
+        assert_eq!(lag_bucket(0.0501, refresh_interval_s), 3);
+
+        for i in 0..15 {
             let step = pc.step(ds1);
-            assert!(matches!(step, PhaseStep::Present { probe: false, .. }));
-            pc.note_presented();
+            assert_eq!(
+                step,
+                PhaseStep::Present {
+                    anchor_early: i < 3,
+                    probe: false,
+                    is_calibration: false,
+                }
+            );
+            pc.note_presented(false);
         }
-        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
 
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: true,
+                is_calibration: true,
+            }
+        );
+        pc.note_presented(true);
+
+        pc.monitor.record(0.0167, refresh_interval_s, true, false);
+        let step = pc.step(ds1);
+        assert_eq!(
+            step,
+            PhaseStep::Present {
+                anchor_early: false,
+                probe: true,
+                is_calibration: false,
+            }
+        );
+        assert_eq!(pc.floor_bucket, 1);
+        assert!(pc.steady);
+        assert_eq!(pc.take_lock_log().map(|(b, _)| b), Some(1));
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: false,
+                probe: false,
+                is_calibration: false,
+            }
+        );
+
+        pc.monitor.record(0.0334, refresh_interval_s, false, true);
+        pc.monitor.record(0.0334, refresh_interval_s, false, true);
         assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
-        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: true, probe: false });
-        pc.note_presented();
+        assert!((pc.margin_bump_s - 0.0005).abs() < 1e-6);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: false,
+                is_calibration: false,
+            }
+        );
+        pc.note_presented(false);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: false,
+                is_calibration: false,
+            }
+        );
+        pc.note_presented(false);
 
-        for _ in 0..43 {
-            assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: false });
+        for _ in 0..27 {
+            assert_eq!(
+                pc.step(ds1),
+                PhaseStep::Present {
+                    anchor_early: false,
+                    probe: false,
+                    is_calibration: false,
+                }
+            );
         }
-        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
-        pc.monitor.record(healthy_delta_s, threshold_s);
-        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: true });
-        assert_eq!(pc.step(ds1), PhaseStep::Present { anchor_early: false, probe: false });
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: false,
+                probe: true,
+                is_calibration: false,
+            }
+        );
+        pc.monitor.record(0.0167, refresh_interval_s, false, false);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: false,
+                probe: true,
+                is_calibration: false,
+            }
+        );
+        assert!(pc.steady);
 
-        for _ in 0..3 {
-            pc.monitor.record(slipped_delta_s, threshold_s);
-            pc.monitor.record(slipped_delta_s, threshold_s);
+        for attempt in 0..3 {
+            pc.monitor.record(0.0334, refresh_interval_s, false, false);
+            pc.monitor.record(0.0334, refresh_interval_s, false, false);
             assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
-            for _ in 0..45 {
-                let _ = pc.step(ds1);
-                pc.note_presented();
+            let wait = if attempt < 2 { 30 } else { 180 };
+            for tick in 0..wait {
+                let s = pc.step(ds1);
+                if tick + 1 < wait {
+                    assert!(matches!(s, PhaseStep::Present { probe: false, .. }));
+                }
+                pc.note_presented(false);
             }
         }
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        assert!(matches!(pc.step(ds1), PhaseStep::Present { .. }));
-
-        pc.was_occluded = true;
-        for _ in 0..14 {
-            assert!(matches!(pc.step(ds1), PhaseStep::Present { probe: false, .. }));
-            pc.note_presented();
-        }
-        assert!(matches!(pc.step(ds1), PhaseStep::Present { probe: true, .. }));
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        pc.monitor.record(slipped_delta_s, threshold_s);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: true,
+                is_calibration: true,
+            }
+        );
+        pc.note_presented(true);
+        pc.monitor.record(0.0005, refresh_interval_s, true, false);
+        let _ = pc.step(ds1);
+        assert_eq!(pc.floor_bucket, 0);
+        pc.monitor.record(0.0167, refresh_interval_s, false, false);
+        pc.monitor.record(0.0167, refresh_interval_s, false, false);
         assert_eq!(pc.step(ds1), PhaseStep::SkipTick);
 
-        for _ in 0..14 {
-            assert!(matches!(pc.step(ds2), PhaseStep::Present { probe: false, .. }));
-            pc.note_presented();
+        pc.was_occluded = true;
+        for _ in 0..15 {
+            assert!(matches!(pc.step(ds1), PhaseStep::Present { probe: false, .. }));
+            pc.note_presented(false);
         }
-        assert!(matches!(pc.step(ds2), PhaseStep::Present { probe: true, .. }));
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        pc.monitor.record(slipped_delta_s, threshold_s);
-        assert_eq!(pc.step(ds2), PhaseStep::SkipTick);
+        assert_eq!(pc.margin_bump_s, 0.0);
+        assert_eq!(
+            pc.step(ds1),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: true,
+                is_calibration: true,
+            }
+        );
+        pc.note_presented(true);
+        pc.monitor.record(0.0334, refresh_interval_s, true, false);
+        let _ = pc.step(ds1);
+        assert_eq!(pc.floor_bucket, 1, "calibration must never accept >=2 VSyncs as floor");
+
+        for _ in 0..15 {
+            assert!(matches!(pc.step(ds2), PhaseStep::Present { probe: false, .. }));
+            pc.note_presented(false);
+        }
+        assert_eq!(
+            pc.step(ds2),
+            PhaseStep::Present {
+                anchor_early: true,
+                probe: true,
+                is_calibration: true,
+            }
+        );
+    }
+
+    #[test]
+    fn vsync_refresh_interval_ignores_skipped_tick_gaps() {
+        let mut prev = 1.0;
+        let t60 = 1.0 / 60.0;
+        let mut interval = t60;
+        interval = update_refresh_interval(interval, None, &mut prev, 1.0 + 2.0 * t60);
+        assert!((interval - t60).abs() < 1e-6);
+        let t120 = 1.0 / 120.0;
+        let next_ts = prev + 3.0 * t120;
+        interval = update_refresh_interval(interval, Some(t120), &mut prev, next_ts);
+        assert!(interval < t60);
+        assert!((vsync_submit_margin_s(t60, 0.0) - 0.0040).abs() < 1e-4);
+        assert!((vsync_submit_margin_s(t60, 0.0020) - 0.0060).abs() < 1e-4);
+        assert!((vsync_submit_margin_s(t120, 0.0) - 0.0024).abs() < 1e-4);
     }
 
     #[cfg(target_os = "macos")]

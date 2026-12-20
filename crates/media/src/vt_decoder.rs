@@ -27,6 +27,7 @@ pub fn release_frame(frame: &DecodedFrame) {
 
 struct FrameSlotInner {
     latest: Option<DecodedFrame>,
+    vsync_pushed: u32,
 }
 
 pub struct FrameSlot {
@@ -34,6 +35,7 @@ pub struct FrameSlot {
     condvar: Condvar,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     vsync_mode: AtomicBool,
+    vsync_late_latch: AtomicBool,
     occluded: AtomicBool,
     focused: AtomicBool,
     has_notify: AtomicBool,
@@ -50,10 +52,11 @@ pub struct FrameSlot {
 impl FrameSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(FrameSlotInner { latest: None }),
+            inner: Mutex::new(FrameSlotInner { latest: None, vsync_pushed: 0 }),
             condvar: Condvar::new(),
             notify: Mutex::new(None),
             vsync_mode: AtomicBool::new(false),
+            vsync_late_latch: AtomicBool::new(false),
             occluded: AtomicBool::new(false),
             focused: AtomicBool::new(true),
             has_notify: AtomicBool::new(false),
@@ -93,8 +96,10 @@ impl FrameSlot {
 
     pub fn set_vsync_mode(&self, enabled: bool) {
         {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             self.vsync_mode.store(enabled, Ordering::Release);
+            self.vsync_late_latch.store(false, Ordering::Release);
+            inner.vsync_pushed = 0;
             if enabled {
                 self.has_pending.store(false, Ordering::Release);
             } else {
@@ -102,6 +107,10 @@ impl FrameSlot {
             }
         }
         self.condvar.notify_all();
+    }
+
+    pub fn set_vsync_late_latch(&self, enabled: bool) {
+        self.vsync_late_latch.store(enabled, Ordering::Relaxed);
     }
 
     pub fn wake_vsync(&self) {
@@ -117,17 +126,24 @@ impl FrameSlot {
         self.consecutive_errors.store(0, Ordering::Relaxed);
         let occluded = self.occluded.load(Ordering::Acquire);
         if self.vsync_mode.load(Ordering::Acquire) {
+            let late_latch = self.vsync_late_latch.load(Ordering::Relaxed);
             let replaced = {
                 let mut inner = self.inner.lock().unwrap();
+                if occluded {
+                    inner.vsync_pushed = 0;
+                } else {
+                    inner.vsync_pushed = inner.vsync_pushed.saturating_add(1);
+                }
                 inner.latest.replace(frame)
             };
             if let Some(old) = replaced {
                 release_frame(&old);
-                if !occluded && self.focused.load(Ordering::Relaxed) {
+                // WHY: high-rate late-latching (e.g. 120 FPS on 60 Hz) intentionally downsamples to the newest frame rather than dropping.
+                if !occluded && !late_latch && self.focused.load(Ordering::Relaxed) {
                     self.dropped_stale.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if !occluded {
+            if !occluded && !late_latch {
                 self.condvar.notify_one();
             }
             return;
@@ -197,9 +213,17 @@ impl FrameSlot {
         }
     }
 
-    pub fn take_for_vsync(&self, deadline: Instant, stop: &AtomicBool) -> Option<DecodedFrame> {
+    pub fn take_for_vsync(
+        &self,
+        deadline: Instant,
+        late_latch: bool,
+        stop: &AtomicBool,
+    ) -> (Option<DecodedFrame>, u32) {
         let mut guard = self.inner.lock().unwrap();
-        while guard.latest.is_none() && !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) {
+            if !late_latch && guard.latest.is_some() {
+                break;
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -210,11 +234,20 @@ impl FrameSlot {
                 .unwrap();
             guard = g;
         }
+        let pushed = std::mem::take(&mut guard.vsync_pushed);
         if stop.load(Ordering::Acquire) {
-            None
+            (None, pushed)
         } else {
-            guard.latest.take()
+            (guard.latest.take(), pushed)
         }
+    }
+
+    pub fn take_latest_vsync_nonblocking(&self) -> Option<DecodedFrame> {
+        if self.occluded.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        guard.latest.take()
     }
 }
 
@@ -776,16 +809,17 @@ mod tests {
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 1);
 
         let t0 = Instant::now();
-        let newest = slot
-            .take_for_vsync(Instant::now() + Duration::from_millis(200), &stop)
-            .expect("newest frame");
+        let (newest, pushed) = slot.take_for_vsync(Instant::now() + Duration::from_millis(200), false, &stop);
+        let newest = newest.expect("newest frame");
         assert_eq!(newest.width, 1920);
+        assert_eq!(pushed, 2);
         assert!(
             t0.elapsed() < Duration::from_millis(50),
             "take_for_vsync must return immediately when a frame is already present"
         );
+        let (empty, pushed_empty) = slot.take_for_vsync(Instant::now(), false, &stop);
         assert!(
-            slot.take_for_vsync(Instant::now(), &stop).is_none(),
+            empty.is_none() && pushed_empty == 0,
             "single-slot VSync storage must be empty after taking the latest frame"
         );
     }
@@ -807,10 +841,9 @@ mod tests {
                 decoded_at: Instant::now(),
             });
         });
-        let frame = slot
-            .take_for_vsync(Instant::now() + Duration::from_millis(200), &stop)
-            .expect("frame arriving before deadline");
-        assert_eq!(frame.width, 2560);
+        let (frame, pushed) = slot.take_for_vsync(Instant::now() + Duration::from_millis(200), false, &stop);
+        assert_eq!(frame.expect("frame arriving before deadline").width, 2560);
+        assert_eq!(pushed, 1);
         handle.join().unwrap();
 
         let slot_wake = slot.clone();
@@ -822,11 +855,61 @@ mod tests {
         });
         let t0 = Instant::now();
         assert!(
-            slot.take_for_vsync(Instant::now() + Duration::from_millis(500), &stop)
+            slot.take_for_vsync(Instant::now() + Duration::from_millis(500), false, &stop)
+                .0
                 .is_none()
         );
         assert!(t0.elapsed() < Duration::from_millis(200));
         wake_handle.join().unwrap();
+    }
+
+    #[test]
+    fn vsync_slot_late_latch_waits_for_deadline_without_counting_drops() {
+        let slot = FrameSlot::new();
+        slot.set_vsync_mode(true);
+        slot.set_vsync_late_latch(true);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        slot.store_frame(DecodedFrame {
+            pixel_buffer: ptr::null_mut(),
+            width: 1280,
+            height: 720,
+            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+            decoded_at: Instant::now(),
+        });
+
+        let slot_tx = slot.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            slot_tx.store_frame(DecodedFrame {
+                pixel_buffer: ptr::null_mut(),
+                width: 2560,
+                height: 1440,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: Instant::now(),
+            });
+        });
+
+        let t0 = Instant::now();
+        let (frame, pushed) = slot.take_for_vsync(t0 + Duration::from_millis(35), true, &stop);
+        assert!(t0.elapsed() >= Duration::from_millis(25));
+        assert_eq!(frame.expect("late-latched newest frame").width, 2560);
+        assert_eq!(pushed, 2);
+        assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 0);
+        handle.join().unwrap();
+
+        slot.store_frame(DecodedFrame {
+            pixel_buffer: ptr::null_mut(),
+            width: 3840,
+            height: 2160,
+            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+            decoded_at: Instant::now(),
+        });
+        assert_eq!(
+            slot.take_latest_vsync_nonblocking().expect("nonblocking refresh").width,
+            3840
+        );
+        assert!(slot.take_latest_vsync_nonblocking().is_none());
     }
 
     #[test]
