@@ -5415,6 +5415,10 @@ impl App {
                         }
                         return;
                     }
+                    if !st.window_focused {
+                        st.last_physical = (position.x, position.y);
+                        return;
+                    }
                     let cursor_visible = st.parts.cursor_visible.load(Ordering::Acquire);
                     if !st.mouse_activated {
                         st.mouse_activated = true;

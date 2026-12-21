@@ -365,6 +365,8 @@ impl RttProbeTable {
 }
 
 const QUASAR_DUPLICATE_MOTION_WS_ENV: &str = "QUASAR_DUPLICATE_MOTION_WS";
+const QUASAR_MOTION_INTERVAL_MS_ENV: &str = "QUASAR_MOTION_INTERVAL_MS";
+const DEFAULT_DC_MOTION_INTERVAL_MS: u64 = 4;
 const MAX_FLUSHED_MOUSE_MOVES: usize = 16;
 const MAX_PENDING_CONTROLLER_AXES: usize = 64;
 
@@ -376,6 +378,20 @@ fn read_duplicate_motion_ws_env() -> bool {
     std::env::var(QUASAR_DUPLICATE_MOTION_WS_ENV)
         .map(|v| parse_env_bool(&v))
         .unwrap_or(false)
+}
+
+fn parse_motion_interval_ms(val: &str) -> Option<Duration> {
+    val.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|ms| Duration::from_millis(ms.min(50)))
+}
+
+fn read_dc_motion_interval() -> Duration {
+    std::env::var(QUASAR_MOTION_INTERVAL_MS_ENV)
+        .ok()
+        .and_then(|v| parse_motion_interval_ms(&v))
+        .unwrap_or(Duration::from_millis(DEFAULT_DC_MOTION_INTERVAL_MS))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -438,7 +454,7 @@ impl MotionMailbox {
         Self { state: StdMutex::new(MotionMailboxState::default()) }
     }
 
-    fn push(&self, op: FastDeviceOp, id_cmd: u64, time_tag: Option<u64>) {
+    fn push(&self, op: FastDeviceOp, id_cmd: u64, time_tag: Option<u64>) -> bool {
         let mut st = self.state.lock().unwrap();
         match op {
             FastDeviceOp::MouseMove { x, y, offset_x, offset_y, is_visible } => {
@@ -452,9 +468,9 @@ impl MotionMailbox {
                         if let Some(t) = time_tag {
                             prev.time_tag = Some(t);
                         }
-                        return;
+                        return false;
                     }
-                    // Cursor visibility boundary changed (lock/unlock): flush pending move first.
+                    // WHY: cursor lock/unlock transitions must flush ahead of the new mode rather than coalescing across it.
                     let prev_move = *prev;
                     if st.flushed_moves.len() >= MAX_FLUSHED_MOUSE_MOVES {
                         st.flushed_moves.pop_front();
@@ -470,8 +486,10 @@ impl MotionMailbox {
                     id_cmd,
                     time_tag,
                 });
+                true
             }
             FastDeviceOp::ControllerAxes { id, axes, value } => {
+                let was_empty = st.pending_axes.is_empty();
                 if let Some(existing) = st.pending_axes.iter_mut().find(|a| a.id == id && a.axes == axes) {
                     existing.value = value;
                     existing.id_cmd = id_cmd;
@@ -490,8 +508,9 @@ impl MotionMailbox {
                         time_tag,
                     });
                 }
+                was_empty
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -519,6 +538,28 @@ impl MotionMailbox {
             return Some(a.encode(from_udp));
         }
         None
+    }
+
+    fn pop_flushed_move(&self, from_udp: bool) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        st.flushed_moves.pop_front().map(|m| m.encode(from_udp))
+    }
+
+    fn pop_pending_move(&self, from_udp: bool) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        st.pending_move.take().map(|m| m.encode(from_udp))
+    }
+
+    fn drain_pending_axes_into(&self, from_udp: bool, out: &mut VecDeque<String>) {
+        let mut st = self.state.lock().unwrap();
+        while let Some(a) = st.pending_axes.pop_front() {
+            out.push_back(a.encode(from_udp));
+        }
+    }
+
+    fn pending_motion_flags(&self) -> (bool, bool) {
+        let st = self.state.lock().unwrap();
+        (st.pending_move.is_some(), !st.pending_axes.is_empty())
     }
 
     fn clear(&self) {
@@ -569,9 +610,10 @@ impl InputLaneSender {
 
     fn push_motion(&self, op: FastDeviceOp, id_cmd: u64, time_tag: Option<u64>) {
         if let Some(mailbox) = &self.motion {
-            mailbox.push(op, id_cmd, time_tag);
-            if let Some(notify) = &self.notify {
-                notify.notify_one();
+            if mailbox.push(op, id_cmd, time_tag) {
+                if let Some(notify) = &self.notify {
+                    notify.notify_one();
+                }
             }
         } else {
             let encoded = op.encode_single(id_cmd, self.from_udp, time_tag);
@@ -605,23 +647,29 @@ pub struct InputLaneReceiver {
     from_udp: bool,
     notify: Arc<Notify>,
     closed: Arc<AtomicBool>,
+    last_mouse_sent: Option<Instant>,
+    last_axes_sent: Option<Instant>,
+    axes_burst: VecDeque<String>,
 }
 
 impl InputLaneReceiver {
     fn try_recv_fields(
         discrete_rx: &mut mpsc::UnboundedReceiver<String>,
+        axes_burst: &mut VecDeque<String>,
         motion: &MotionMailbox,
         from_udp: bool,
     ) -> Option<String> {
-        // High-priority discrete lane is always drained ahead of coalesced continuous motion.
         if let Ok(msg) = discrete_rx.try_recv() {
+            return Some(msg);
+        }
+        if let Some(msg) = axes_burst.pop_front() {
             return Some(msg);
         }
         motion.pop_next(from_udp)
     }
 
     pub fn try_recv(&mut self) -> Option<String> {
-        Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp)
+        Self::try_recv_fields(&mut self.discrete_rx, &mut self.axes_burst, &self.motion, self.from_udp)
     }
 
     pub async fn recv(&mut self) -> Option<String> {
@@ -630,13 +678,91 @@ impl InputLaneReceiver {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(msg) = Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp) {
+            if let Some(msg) =
+                Self::try_recv_fields(&mut self.discrete_rx, &mut self.axes_burst, &self.motion, self.from_udp)
+            {
                 return Some(msg);
             }
             if self.closed.load(Ordering::Acquire) {
-                return Self::try_recv_fields(&mut self.discrete_rx, &self.motion, self.from_udp);
+                return Self::try_recv_fields(
+                    &mut self.discrete_rx,
+                    &mut self.axes_burst,
+                    &self.motion,
+                    self.from_udp,
+                );
             }
             notified.await;
+        }
+    }
+
+    // WHY: leading-edge pacing caps sustained 1000+ Hz mouse/axis UDP bursts without delaying clicks, keys, visibility flips, or first motion.
+    pub async fn recv_paced(&mut self, min_interval: Duration) -> Option<String> {
+        if min_interval.is_zero() {
+            return self.recv().await;
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Ok(msg) = self.discrete_rx.try_recv() {
+                return Some(msg);
+            }
+            if let Some(msg) = self.motion.pop_flushed_move(self.from_udp) {
+                return Some(msg);
+            }
+            if let Some(msg) = self.axes_burst.pop_front() {
+                return Some(msg);
+            }
+
+            let closed = self.closed.load(Ordering::Acquire);
+            let now = Instant::now();
+            let (has_move, has_axes) = self.motion.pending_motion_flags();
+            let mut next_deadline: Option<Instant> = None;
+
+            if has_move {
+                let due = self.last_mouse_sent.map(|t| t + min_interval);
+                if closed || due.is_none_or(|d| now >= d) {
+                    if let Some(msg) = self.motion.pop_pending_move(self.from_udp) {
+                        self.last_mouse_sent = Some(now);
+                        return Some(msg);
+                    }
+                } else if let Some(d) = due {
+                    next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
+                }
+            }
+
+            if has_axes {
+                let due = self.last_axes_sent.map(|t| t + min_interval);
+                if closed || due.is_none_or(|d| now >= d) {
+                    self.motion.drain_pending_axes_into(self.from_udp, &mut self.axes_burst);
+                    if let Some(msg) = self.axes_burst.pop_front() {
+                        self.last_axes_sent = Some(now);
+                        return Some(msg);
+                    }
+                } else if let Some(d) = due {
+                    next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
+                }
+            }
+
+            if closed {
+                return Self::try_recv_fields(
+                    &mut self.discrete_rx,
+                    &mut self.axes_burst,
+                    &self.motion,
+                    self.from_udp,
+                );
+            }
+
+            if let Some(deadline) = next_deadline {
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 }
@@ -659,6 +785,9 @@ fn coalescing_lane(from_udp: bool) -> (Arc<InputLaneSender>, InputLaneReceiver) 
         from_udp,
         notify,
         closed,
+        last_mouse_sent: None,
+        last_axes_sent: None,
+        axes_burst: VecDeque::new(),
     };
     (sender, receiver)
 }
@@ -961,6 +1090,7 @@ pub struct SessionInner {
     cursor_notify: CursorNotifySlot,
     controller_ids: Arc<StdMutex<HashMap<String, u64>>>,
     slot: Arc<FrameSlot>,
+    frames_received: AtomicU64,
     audio_out: StdMutex<Option<AudioOutput>>,
     audio_output_device: StdMutex<Option<String>>,
     audio_input_device: StdMutex<Option<String>>,
@@ -1253,6 +1383,48 @@ impl KeyframeRequester {
             }
             Err(e) => inner.log(format!("[vt] keyframe request failed ({reason}): {e}")),
         }
+    }
+}
+
+#[derive(Default)]
+struct ReceivedFrameCounter {
+    last_ts: Option<u32>,
+    last_ts_completed: bool,
+}
+
+impl ReceivedFrameCounter {
+    fn on_packet(&mut self, timestamp: u32, marker: bool) -> u64 {
+        let mut completed = 0u64;
+        match self.last_ts {
+            Some(prev) if prev == timestamp => {
+                if marker && !self.last_ts_completed {
+                    self.last_ts_completed = true;
+                    completed += 1;
+                }
+            }
+            Some(prev) => {
+                // WHY: ignore out-of-order/duplicate packets from older RTP timestamps so late RTX never double-counts frames.
+                if (timestamp.wrapping_sub(prev) as i32) <= 0 {
+                    return 0;
+                }
+                if !self.last_ts_completed {
+                    completed += 1;
+                }
+                self.last_ts = Some(timestamp);
+                self.last_ts_completed = marker;
+                if marker {
+                    completed += 1;
+                }
+            }
+            None => {
+                self.last_ts = Some(timestamp);
+                self.last_ts_completed = marker;
+                if marker {
+                    completed += 1;
+                }
+            }
+        }
+        completed
     }
 }
 
@@ -1619,6 +1791,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     };
 
     let mut pts_unwrapper = PtsUnwrapper::new();
+    let mut rx_frame_counter = ReceivedFrameCounter::default();
     let mut last_errors_seen: u64 = 0;
     let mut last_loss_seen: u64 = 0;
     let mut recovery = LossRecovery::default();
@@ -1655,6 +1828,10 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
         let rtp_pkt = match packet_event {
             Some(TrackRemoteEvent::OnRtpPacket(p)) => {
                 pkt_count += 1;
+                let completed = rx_frame_counter.on_packet(p.header.timestamp, p.header.marker);
+                if completed > 0 {
+                    inner.frames_received.fetch_add(completed, Ordering::Relaxed);
+                }
                 Some(p)
             }
             Some(TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnEnding) => break,
@@ -1832,8 +2009,10 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
         Assembler::Av1(a) => a.reorder_stats(),
     };
     let snap = inner.stats.snapshot();
+    let rx_frames = inner.frames_received.load(Ordering::Relaxed);
+    let dec_frames = inner.slot.decoded.load(Ordering::Relaxed);
     inner.log(format!(
-        "[video-loop] ended after {pkt_count} packets: gaps={} healed={} late={} loss_drops={last_loss_seen} nacks={} rtx={} idr_recoveries={} idr_avg_ms={} idr_max_ms={} decoder_resets={resets}",
+        "[video-loop] ended after {pkt_count} packets: rx_frames={rx_frames} dec_frames={dec_frames} gaps={} healed={} late={} loss_drops={last_loss_seen} nacks={} rtx={} idr_recoveries={} idr_avg_ms={} idr_max_ms={} decoder_resets={resets}",
         reorder.gaps_opened,
         reorder.gaps_healed,
         reorder.late_packets,
@@ -2290,8 +2469,9 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
         let mut dc_rx = inner.input.attach_dc_lane();
         let inner_dc = inner.clone();
         let dc3 = dc.clone();
+        let motion_interval = read_dc_motion_interval();
         tokio::spawn(async move {
-            while let Some(msg) = dc_rx.recv().await {
+            while let Some(msg) = dc_rx.recv_paced(motion_interval).await {
                 if inner_dc.disconnected() {
                     break;
                 }
@@ -2356,7 +2536,7 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
     {
         let inner2 = inner.clone();
         tokio::spawn(async move {
-            let mut prev: Option<(Instant, u64, u64, u64, u64)> = None;
+            let mut prev: Option<(Instant, u64, u64, u64, u64, u64)> = None;
             let mut last_keepalive: Option<Instant> = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2420,17 +2600,26 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
                 }
                 let Some((bytes, received, pkts_recv, pkts_lost, nacks, rtx)) = found else { continue };
                 let decoded = inner2.slot.decoded.load(Ordering::Relaxed);
+                let rx_frames_total = inner2.frames_received.load(Ordering::Relaxed);
                 inner2.stats.update(|s| {
                     s.frames_decoded_total = decoded;
                     s.nacks_sent = nacks;
                     s.rtx_received = rtx;
                 });
                 let now = Instant::now();
-                if let Some((pt, pb, pd, pr, pl)) = prev {
+                if let Some((pt, pb, pd, prx, pr, pl)) = prev {
                     let elapsed = now.duration_since(pt).as_secs_f64().max(0.001);
                     let real_bitrate = (bytes.saturating_sub(pb) * 8) as f64 / elapsed;
                     let decoded_fps = (decoded.saturating_sub(pd) as f64 / elapsed).round() as u64;
-                    let received_fps = if received > 0 { received } else { decoded_fps };
+                    let local_received_fps = (rx_frames_total.saturating_sub(prx) as f64 / elapsed).round() as u64;
+                    // WHY: rtc 0.21 leaves InboundRtpStreamStats.frames_per_second at 0.0; measure RTP frame completions directly.
+                    let received_fps = if rx_frames_total > 0 {
+                        local_received_fps
+                    } else if received > 0 {
+                        received
+                    } else {
+                        decoded_fps
+                    };
                     let delta_recv = pkts_recv.saturating_sub(pr);
                     let delta_lost = pkts_lost.saturating_sub(pl);
                     let total_pkts = delta_recv + delta_lost;
@@ -2455,7 +2644,7 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
                         "time": ping_tag,
                     }));
                 }
-                prev = Some((now, bytes, decoded, pkts_recv, pkts_lost));
+                prev = Some((now, bytes, decoded, rx_frames_total, pkts_recv, pkts_lost));
             }
         });
     }
@@ -3037,6 +3226,7 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
         cursor_notify: cursor_notify.clone(),
         controller_ids: Arc::new(StdMutex::new(HashMap::new())),
         slot: FrameSlot::new(),
+        frames_received: AtomicU64::new(0),
         audio_out: StdMutex::new(None),
         audio_output_device: StdMutex::new(config.audio_output_device.clone()),
         audio_input_device: StdMutex::new(config.audio_input_device.clone()),
@@ -4111,5 +4301,167 @@ mod tests {
 
         producer.await.unwrap();
         assert!(dc_rx.recv().await.is_none(), "receiver must return None after close_dc");
+    }
+
+    #[tokio::test]
+    async fn dc_motion_pacing_leading_edge_and_coalescing() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+        let interval = Duration::from_millis(20);
+
+        let t0 = Instant::now();
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.1,
+            y: 0.1,
+            offset_x: 2,
+            offset_y: -1,
+            is_visible: false,
+        });
+        let first: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("leading edge")).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(10), "leading edge motion must send immediately");
+        assert_eq!(first["offsetX"], 2);
+        assert_eq!(first["offsetY"], -1);
+
+        let burst_start = Instant::now();
+        for i in 1..=10i64 {
+            sender.send_fast(FastDeviceOp::MouseMove {
+                x: 0.1 + i as f64 * 0.01,
+                y: 0.2,
+                offset_x: 3,
+                offset_y: -2,
+                is_visible: false,
+            });
+        }
+        let coalesced: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("paced burst")).unwrap();
+        assert!(burst_start.elapsed() >= Duration::from_millis(15), "subsequent burst should wait for pacing window");
+        assert_eq!(coalesced["offsetX"], 30);
+        assert_eq!(coalesced["offsetY"], -20);
+        assert!(dc_rx.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn dc_motion_pacing_discrete_bypasses_and_flushes_immediately() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+        let interval = Duration::from_millis(80);
+
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.2,
+            y: 0.2,
+            offset_x: 1,
+            offset_y: 1,
+            is_visible: false,
+        });
+        let _ = dc_rx.recv_paced(interval).await.expect("leading move");
+
+        let t0 = Instant::now();
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            offset_x: 7,
+            offset_y: -4,
+            is_visible: false,
+        });
+        sender.send_fast(FastDeviceOp::MouseButton { is_pressed: true, btn: 0 });
+
+        let mv: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("flushed move")).unwrap();
+        let btn: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("button")).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(25), "discrete click must flush pending move immediately");
+        assert_eq!(mv["action"], "move");
+        assert_eq!(mv["offsetX"], 7);
+        assert_eq!(mv["offsetY"], -4);
+        assert_eq!(btn["action"], "button");
+    }
+
+    #[tokio::test]
+    async fn dc_motion_pacing_visibility_flip_not_delayed() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+        let interval = Duration::from_millis(80);
+
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.1,
+            y: 0.1,
+            offset_x: 1,
+            offset_y: 0,
+            is_visible: true,
+        });
+        let _ = dc_rx.recv_paced(interval).await.expect("leading move");
+
+        let t0 = Instant::now();
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.3,
+            y: 0.3,
+            offset_x: 4,
+            offset_y: 2,
+            is_visible: true,
+        });
+        sender.send_fast(FastDeviceOp::MouseMove {
+            x: 0.3,
+            y: 0.3,
+            offset_x: 9,
+            offset_y: -3,
+            is_visible: false,
+        });
+
+        let flushed: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("flushed flip")).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(25), "visibility flip must flush immediately");
+        assert_eq!(flushed["isVisible"], true);
+        assert_eq!(flushed["offsetX"], 4);
+        assert_eq!(flushed["offsetY"], 2);
+    }
+
+    #[tokio::test]
+    async fn dc_motion_pacing_gamepad_axes_drain_full_snapshot_together() {
+        let sender = InputSender::new();
+        let mut dc_rx = sender.attach_dc_lane();
+        sender.set_dc_open(true);
+        let interval = Duration::from_millis(80);
+
+        for axis in 0..4usize {
+            sender.send_fast(FastDeviceOp::ControllerAxes {
+                id: 1,
+                axes: axis,
+                value: (axis as i32 + 1) * 1000,
+            });
+        }
+
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let v: Value = serde_json::from_str(&dc_rx.recv_paced(interval).await.expect("axis")).unwrap();
+            seen.push((v["axes"].as_u64().unwrap(), v["value"].as_i64().unwrap()));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(25), "all axes from one poll tick must drain together");
+        assert_eq!(seen, vec![(0, 1000), (1, 2000), (2, 3000), (3, 4000)]);
+    }
+
+    #[test]
+    fn received_frame_counter_handles_marker_and_missing_marker_ts_change() {
+        let mut c = ReceivedFrameCounter::default();
+        assert_eq!(c.on_packet(100, false), 0);
+        assert_eq!(c.on_packet(100, true), 1);
+        assert_eq!(c.on_packet(100, true), 0);
+        assert_eq!(c.on_packet(90, true), 0);
+        assert_eq!(c.on_packet(200, false), 0);
+        assert_eq!(c.on_packet(300, false), 1);
+        assert_eq!(c.on_packet(300, true), 1);
+        assert_eq!(c.on_packet(400, false), 0);
+        assert_eq!(c.on_packet(500, true), 2);
+        let mut wrap = ReceivedFrameCounter::default();
+        assert_eq!(wrap.on_packet(u32::MAX - 10, true), 1);
+        assert_eq!(wrap.on_packet(5, true), 1);
+        assert_eq!(wrap.on_packet(u32::MAX - 10, true), 0);
+    }
+
+    #[test]
+    fn parse_motion_interval_ms_clamps_and_handles_zero() {
+        assert_eq!(parse_motion_interval_ms("0"), Some(Duration::ZERO));
+        assert_eq!(parse_motion_interval_ms("4"), Some(Duration::from_millis(4)));
+        assert_eq!(parse_motion_interval_ms(" 250 "), Some(Duration::from_millis(50)));
+        assert_eq!(parse_motion_interval_ms("invalid"), None);
     }
 }
