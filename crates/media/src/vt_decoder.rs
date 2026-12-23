@@ -13,8 +13,103 @@ pub struct DecodedFrame {
     pub pixel_buffer: CVPixelBufferRef,
     pub width: u32,
     pub height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub crop_x: u32,
+    pub crop_y: u32,
     pub pixel_format: u32,
     pub decoded_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn amd_av1_aligned_active_dims(coded_w: u32, coded_h: u32) -> Option<(u32, u32)> {
+    // WHY: AMD VCN 4.0 AMF AV1 pads non-64x16 streams directly in OBU_SEQUENCE_HEADER with no bitstream crop syntax (AMF#423).
+    match (coded_w, coded_h) {
+        (3392, 2112) => Some((3360, 2100)),
+        (3840, 2432) => Some((3840, 2400)),
+        (2176, 1360) => Some((2160, 1350)),
+        (1920, 1216) => Some((1920, 1200)),
+        (1728, 1056) | (1696, 1056) => Some((1680, 1050)),
+        (1472, 912) => Some((1440, 900)),
+        (1920, 1082) | (1920, 1088) => Some((1920, 1080)),
+        (1600, 912) => Some((1600, 900)),
+        (3200, 1808) => Some((3200, 1800)),
+        (2560, 1472) => Some((2560, 1440)),
+        (3840, 2162) | (3840, 2176) => Some((3840, 2160)),
+        (3328, 2160) => Some((3320, 2160)),
+        (2944, 1920) => Some((2940, 1912)),
+        (2752, 2048) => Some((2732, 2048)),
+        (2048, 1344) => Some((2048, 1330)),
+        (1856, 1168) => Some((1800, 1168)),
+        (1920, 816) => Some((1920, 810)),
+        (3072, 1968) => Some((3024, 1964)),
+        (3072, 1904) => Some((3024, 1890)),
+        (3456, 2240) => Some((3456, 2234)),
+        _ => None,
+    }
+}
+
+fn parse_clean_rect(
+    coded_w: u32,
+    coded_h: u32,
+    rect: (f64, f64, f64, f64),
+    origin_top_left: bool,
+) -> Option<FrameCrop> {
+    let (rx, ry, rw, rh) = rect;
+    if coded_w == 0 || coded_h == 0 || !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+        return None;
+    }
+    if rw < 1.0 || rh < 1.0 || rw > coded_w as f64 + 0.5 || rh > coded_h as f64 + 0.5 {
+        return None;
+    }
+    let width = (rw.round() as u32).clamp(1, coded_w);
+    let height = (rh.round() as u32).clamp(1, coded_h);
+    let x = (rx.round().max(0.0) as u32).min(coded_w.saturating_sub(width));
+    let top_y_f = if origin_top_left {
+        ry
+    } else {
+        // WHY: CVImageBufferGetCleanRect uses Quartz bottom-left Y; flip to top-left Metal texture coords.
+        (coded_h as f64) - (ry + rh)
+    };
+    let y = (top_y_f.round().max(0.0) as u32).min(coded_h.saturating_sub(height));
+    if x > 0 || y > 0 || width < coded_w || height < coded_h {
+        Some(FrameCrop { x, y, width, height })
+    } else {
+        None
+    }
+}
+
+pub fn resolve_active_crop(
+    codec: CodecKind,
+    coded_w: u32,
+    coded_h: u32,
+    pb_clean_bottom_left: Option<(f64, f64, f64, f64)>,
+    fmt_clean_top_left: Option<(f64, f64, f64, f64)>,
+) -> FrameCrop {
+    if let Some(crop) = pb_clean_bottom_left.and_then(|r| parse_clean_rect(coded_w, coded_h, r, false)) {
+        return crop;
+    }
+    if let Some(crop) = fmt_clean_top_left.and_then(|r| parse_clean_rect(coded_w, coded_h, r, true)) {
+        return crop;
+    }
+    if codec == CodecKind::Av1 {
+        if let Some((w, h)) = amd_av1_aligned_active_dims(coded_w, coded_h) {
+            return FrameCrop { x: 0, y: 0, width: w, height: h };
+        }
+    }
+    FrameCrop {
+        x: 0,
+        y: 0,
+        width: coded_w,
+        height: coded_h,
+    }
 }
 
 unsafe impl Send for DecodedFrame {}
@@ -336,6 +431,9 @@ mod imp {
 
     struct CallbackContext {
         slot: Arc<FrameSlot>,
+        codec: CodecKind,
+        fmt_coded: (u32, u32),
+        fmt_clean_top_left: (f64, f64, f64, f64),
     }
 
     unsafe extern "C" fn decode_output_callback(
@@ -365,13 +463,26 @@ mod imp {
             }
             return;
         }
-        let width = CVPixelBufferGetWidth(image_buffer) as u32;
-        let height = CVPixelBufferGetHeight(image_buffer) as u32;
+        let coded_width = CVPixelBufferGetWidth(image_buffer) as u32;
+        let coded_height = CVPixelBufferGetHeight(image_buffer) as u32;
+        let clean = CVImageBufferGetCleanRect(image_buffer);
+        let fmt_clean = ((coded_width, coded_height) == ctx.fmt_coded).then_some(ctx.fmt_clean_top_left);
+        let crop = resolve_active_crop(
+            ctx.codec,
+            coded_width,
+            coded_height,
+            Some((clean.origin.x, clean.origin.y, clean.size.width, clean.size.height)),
+            fmt_clean,
+        );
         let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
         ctx.slot.store(DecodedFrame {
             pixel_buffer: retain(image_buffer.cast()).cast_mut(),
-            width,
-            height,
+            width: crop.width,
+            height: crop.height,
+            coded_width,
+            coded_height,
+            crop_x: crop.x,
+            crop_y: crop.y,
             pixel_format,
             decoded_at: Instant::now(),
         });
@@ -530,7 +641,20 @@ mod imp {
         }
 
         fn create(format_desc: CMFormatDescriptionRef, codec: CodecKind, slot: Arc<FrameSlot>) -> Result<Self, VtError> {
-            let mut context = Box::new(CallbackContext { slot: slot.clone() });
+            let fmt_dim = unsafe { CMVideoFormatDescriptionGetDimensions(format_desc) };
+            let fmt_coded = (fmt_dim.width.max(0) as u32, fmt_dim.height.max(0) as u32);
+            let fmt_clean = unsafe { CMVideoFormatDescriptionGetCleanAperture(format_desc, 1) };
+            let mut context = Box::new(CallbackContext {
+                slot: slot.clone(),
+                codec,
+                fmt_coded,
+                fmt_clean_top_left: (
+                    fmt_clean.origin.x,
+                    fmt_clean.origin.y,
+                    fmt_clean.size.width,
+                    fmt_clean.size.height,
+                ),
+            });
             let ctx_ptr: *mut c_void = (&mut *context as *mut CallbackContext).cast::<c_void>();
             let callback_struct = Box::new(VTDecompressionOutputCallbackStruct {
                 callback: decode_output_callback,
@@ -586,9 +710,22 @@ mod imp {
             self.property_statuses
         }
 
-        pub fn dimensions(&self) -> (u32, u32) {
+        pub fn coded_dimensions(&self) -> (u32, u32) {
             let d = unsafe { CMVideoFormatDescriptionGetDimensions(self.format_desc) };
             (d.width.max(0) as u32, d.height.max(0) as u32)
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            let (cw, ch) = self.coded_dimensions();
+            let clean = unsafe { CMVideoFormatDescriptionGetCleanAperture(self.format_desc, 1) };
+            let crop = resolve_active_crop(
+                self.codec,
+                cw,
+                ch,
+                None,
+                Some((clean.origin.x, clean.origin.y, clean.size.width, clean.size.height)),
+            );
+            (crop.width, crop.height)
         }
 
         pub fn decode(&mut self, sample_data: &[u8]) -> Result<(), VtError> {
@@ -722,6 +859,10 @@ mod imp {
             false
         }
 
+        pub fn coded_dimensions(&self) -> (u32, u32) {
+            (0, 0)
+        }
+
         pub fn dimensions(&self) -> (u32, u32) {
             (0, 0)
         }
@@ -750,6 +891,96 @@ mod tests {
     use std::ptr;
     use std::sync::atomic::AtomicUsize;
 
+    fn dummy_frame(width: u32, height: u32, decoded_at: Instant) -> DecodedFrame {
+        DecodedFrame {
+            pixel_buffer: ptr::null_mut(),
+            width,
+            height,
+            coded_width: width,
+            coded_height: height,
+            crop_x: 0,
+            crop_y: 0,
+            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+            decoded_at,
+        }
+    }
+
+    #[test]
+    fn resolve_active_crop_flips_corevideo_clean_rect_and_prefers_pb_over_fmt() {
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 3392, 2112, Some((0.0, 12.0, 3360.0, 2100.0)), None),
+            FrameCrop { x: 0, y: 0, width: 3360, height: 2100 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Hevc, 3392, 2112, Some((0.0, 0.0, 3360.0, 2100.0)), None),
+            FrameCrop { x: 0, y: 12, width: 3360, height: 2100 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::H264, 3392, 2112, Some((16.0, 6.0, 3360.0, 2100.0)), None),
+            FrameCrop { x: 16, y: 6, width: 3360, height: 2100 }
+        );
+        assert_eq!(
+            resolve_active_crop(
+                CodecKind::Hevc,
+                3392,
+                2112,
+                Some((0.0, 0.0, 3392.0, 2112.0)),
+                Some((0.0, 0.0, 3360.0, 2100.0)),
+            ),
+            FrameCrop { x: 0, y: 0, width: 3360, height: 2100 }
+        );
+        assert_eq!(
+            resolve_active_crop(
+                CodecKind::Av1,
+                3392,
+                2112,
+                Some((8.0, 10.0, 3360.0, 2100.0)),
+                Some((0.0, 0.0, 3360.0, 2100.0)),
+            ),
+            FrameCrop { x: 8, y: 2, width: 3360, height: 2100 }
+        );
+    }
+
+    #[test]
+    fn resolve_active_crop_strips_amd_av1_alignment_padding_only_for_av1() {
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 3392, 2112, Some((0.0, 0.0, 3392.0, 2112.0)), None),
+            FrameCrop { x: 0, y: 0, width: 3360, height: 2100 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 1920, 1082, None, None),
+            FrameCrop { x: 0, y: 0, width: 1920, height: 1080 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 1920, 1088, None, None),
+            FrameCrop { x: 0, y: 0, width: 1920, height: 1080 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 1728, 1056, None, None),
+            FrameCrop { x: 0, y: 0, width: 1680, height: 1050 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 1472, 912, None, None),
+            FrameCrop { x: 0, y: 0, width: 1440, height: 900 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 3840, 2432, None, None),
+            FrameCrop { x: 0, y: 0, width: 3840, height: 2400 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Av1, 2560, 1600, None, None),
+            FrameCrop { x: 0, y: 0, width: 2560, height: 1600 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::Hevc, 3392, 2112, None, None),
+            FrameCrop { x: 0, y: 0, width: 3392, height: 2112 }
+        );
+        assert_eq!(
+            resolve_active_crop(CodecKind::H264, 3392, 2112, None, None),
+            FrameCrop { x: 0, y: 0, width: 3392, height: 2112 }
+        );
+    }
+
     #[test]
     fn frame_slot_coalesces_wakeups_until_taken() {
         let slot = FrameSlot::new();
@@ -760,25 +991,13 @@ mod tests {
         }));
 
         for _ in 0..5 {
-            slot.store_frame(DecodedFrame {
-                pixel_buffer: ptr::null_mut(),
-                width: 1920,
-                height: 1080,
-                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-                decoded_at: Instant::now(),
-            });
+            slot.store_frame(dummy_frame(1920, 1080, Instant::now()));
         }
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 4);
 
         assert!(slot.take_latest().is_some());
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 1920,
-            height: 1080,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now(),
-        });
+        slot.store_frame(dummy_frame(1920, 1080, Instant::now()));
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
@@ -789,20 +1008,8 @@ mod tests {
         slot.set_vsync_mode(true);
         let stop = AtomicBool::new(false);
 
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 1280,
-            height: 720,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now() - Duration::from_millis(16),
-        });
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 1920,
-            height: 1080,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now(),
-        });
+        slot.store_frame(dummy_frame(1280, 720, Instant::now() - Duration::from_millis(16)));
+        slot.store_frame(dummy_frame(1920, 1080, Instant::now()));
 
         let released = TEST_RELEASED_WIDTHS.with(|w| w.borrow().clone());
         assert_eq!(released, vec![1280], "superseded frame must be released immediately");
@@ -833,13 +1040,7 @@ mod tests {
         let slot_tx = slot.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            slot_tx.store_frame(DecodedFrame {
-                pixel_buffer: ptr::null_mut(),
-                width: 2560,
-                height: 1440,
-                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-                decoded_at: Instant::now(),
-            });
+            slot_tx.store_frame(dummy_frame(2560, 1440, Instant::now()));
         });
         let (frame, pushed) = slot.take_for_vsync(Instant::now() + Duration::from_millis(200), false, &stop);
         assert_eq!(frame.expect("frame arriving before deadline").width, 2560);
@@ -870,24 +1071,12 @@ mod tests {
         slot.set_vsync_late_latch(true);
         let stop = Arc::new(AtomicBool::new(false));
 
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 1280,
-            height: 720,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now(),
-        });
+        slot.store_frame(dummy_frame(1280, 720, Instant::now()));
 
         let slot_tx = slot.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(12));
-            slot_tx.store_frame(DecodedFrame {
-                pixel_buffer: ptr::null_mut(),
-                width: 2560,
-                height: 1440,
-                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-                decoded_at: Instant::now(),
-            });
+            slot_tx.store_frame(dummy_frame(2560, 1440, Instant::now()));
         });
 
         let t0 = Instant::now();
@@ -898,13 +1087,7 @@ mod tests {
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 0);
         handle.join().unwrap();
 
-        slot.store_frame(DecodedFrame {
-            pixel_buffer: ptr::null_mut(),
-            width: 3840,
-            height: 2160,
-            pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-            decoded_at: Instant::now(),
-        });
+        slot.store_frame(dummy_frame(3840, 2160, Instant::now()));
         assert_eq!(
             slot.take_latest_vsync_nonblocking().expect("nonblocking refresh").width,
             3840
@@ -917,13 +1100,7 @@ mod tests {
         let slot = FrameSlot::new();
         slot.set_occluded(true);
         for w in [1280u32, 1920, 2560] {
-            slot.store_frame(DecodedFrame {
-                pixel_buffer: ptr::null_mut(),
-                width: w,
-                height: 1600,
-                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
-                decoded_at: Instant::now(),
-            });
+            slot.store_frame(dummy_frame(w, 1600, Instant::now()));
         }
         assert_eq!(slot.dropped_stale.load(Ordering::Relaxed), 0);
         assert!(slot.take_latest_if_visible().is_none());

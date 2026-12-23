@@ -329,6 +329,44 @@ pub fn release_test_frame(frame: &DecodedFrame) {
     release_frame(frame);
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn crop_uv_transform(
+    coded_w: u32,
+    coded_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    active_w: u32,
+    active_h: u32,
+) -> ([f32; 2], [f32; 2]) {
+    let cw = coded_w.max(1);
+    let ch = coded_h.max(1);
+    let aw = active_w.clamp(1, cw);
+    let ah = active_h.clamp(1, ch);
+    let cx = crop_x.min(cw.saturating_sub(aw));
+    let cy = crop_y.min(ch.saturating_sub(ah));
+    if cx == 0 && cy == 0 && aw == cw && ah == ch {
+        return ([1.0, 1.0], [0.0, 0.0]);
+    }
+    // WHY: inset cropped edges by 1 luma px (0.5 4:2:0 chroma texel) so bilinear filtering never samples black padding.
+    let cwf = cw as f32;
+    let chf = ch as f32;
+    let mut u0 = if cx > 0 { (cx as f32 + 1.0) / cwf } else { 0.0 };
+    let mut u1 = if cx + aw < cw { ((cx + aw) as f32 - 1.0) / cwf } else { 1.0 };
+    if u1 < u0 {
+        let mid = (cx as f32 + aw as f32 * 0.5) / cwf;
+        u0 = mid;
+        u1 = mid;
+    }
+    let mut v0 = if cy > 0 { (cy as f32 + 1.0) / chf } else { 0.0 };
+    let mut v1 = if cy + ah < ch { ((cy + ah) as f32 - 1.0) / chf } else { 1.0 };
+    if v1 < v0 {
+        let mid = (cy as f32 + ah as f32 * 0.5) / chf;
+        v0 = mid;
+        v1 = mid;
+    }
+    ([u1 - u0, v1 - v0], [u0, v0])
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -345,6 +383,8 @@ using namespace metal;
 struct Uniforms {
     float2 quad_scale;
     float2 quad_offset;
+    float2 uv_scale;
+    float2 uv_offset;
     float4 row0;
     float4 row1;
     float4 row2;
@@ -359,7 +399,7 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
                          constant Uniforms& u [[buffer(1)]]) {
     VSOut o;
     float4 v = verts[vid];
-    o.uv = float2(v.z, 1.0 - v.w);
+    o.uv = float2(v.z, 1.0 - v.w) * u.uv_scale + u.uv_offset;
     o.pos = float4(v.xy * u.quad_scale + u.quad_offset, 0.0, 1.0);
     return o;
 }
@@ -453,9 +493,11 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Uniforms {
-        quad_scale: [f32; 2],
-        quad_offset: [f32; 2],
+    pub(super) struct Uniforms {
+        pub(super) quad_scale: [f32; 2],
+        pub(super) quad_offset: [f32; 2],
+        pub(super) uv_scale: [f32; 2],
+        pub(super) uv_offset: [f32; 2],
         rows: [[f32; 4]; 3],
         misc: [f32; 4],
     }
@@ -857,9 +899,14 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             layer_ref.setDrawableSize(NSSize::new(width.max(1) as f64, height.max(1) as f64));
         }
 
-        fn uniforms_for(
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn uniforms_for(
             src_w: u32,
             src_h: u32,
+            coded_w: u32,
+            coded_h: u32,
+            crop_x: u32,
+            crop_y: u32,
             dst_w: u32,
             dst_h: u32,
             adjust: ColorAdjust,
@@ -877,10 +924,13 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             };
             let fills_viewport = sx >= 0.9995 && sy >= 0.9995;
             let bt2020 = is_10bit && src_w >= 2560;
+            let (uv_scale, uv_offset) = crop_uv_transform(coded_w, coded_h, crop_x, crop_y, src_w, src_h);
             (
                 Uniforms {
                     quad_scale: [sx, sy],
                     quad_offset: [0.0, 0.0],
+                    uv_scale,
+                    uv_offset,
                     rows: yuv_rows(full_range, bt2020),
                     misc: [adjust.brightness, adjust.contrast, adjust.saturation, 0.0],
                 },
@@ -970,6 +1020,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             cv_textures: Option<[OwnedCvTexture; 2]>,
             src_w: u32,
             src_h: u32,
+            coded_w: u32,
+            coded_h: u32,
+            crop_x: u32,
+            crop_y: u32,
             dst_w: u32,
             dst_h: u32,
             adjust: ColorAdjust,
@@ -977,8 +1031,19 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             is_10bit: bool,
         ) {
             let start = std::time::Instant::now();
-            let (uniforms, fills_viewport) =
-                Self::uniforms_for(src_w, src_h, dst_w, dst_h, adjust, full_range, is_10bit);
+            let (uniforms, fills_viewport) = Self::uniforms_for(
+                src_w,
+                src_h,
+                coded_w,
+                coded_h,
+                crop_x,
+                crop_y,
+                dst_w,
+                dst_h,
+                adjust,
+                full_range,
+                is_10bit,
+            );
             let attachment = self
                 .render_pass
                 .color_attachments()
@@ -1118,11 +1183,19 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
             };
             let src_w = frame.width;
             let src_h = frame.height;
+            let plane0_w = unsafe { CVPixelBufferGetWidthOfPlane(frame.pixel_buffer, 0) as u32 };
+            let plane0_h = unsafe { CVPixelBufferGetHeightOfPlane(frame.pixel_buffer, 0) as u32 };
+            let coded_w = if plane0_w > 0 { plane0_w } else { frame.coded_width.max(src_w) };
+            let coded_h = if plane0_h > 0 { plane0_h } else { frame.coded_height.max(src_h) };
+            let plane1_w = unsafe { CVPixelBufferGetWidthOfPlane(frame.pixel_buffer, 1) as u32 };
+            let plane1_h = unsafe { CVPixelBufferGetHeightOfPlane(frame.pixel_buffer, 1) as u32 };
+            let uv_w = if plane1_w > 0 { plane1_w } else { coded_w.div_ceil(2) };
+            let uv_h = if plane1_h > 0 { plane1_h } else { coded_h.div_ceil(2) };
             let dst_w = target.width() as u32;
             let dst_h = target.height() as u32;
 
-            let textures = self.cv_texture(frame.pixel_buffer, y_format, 0, src_w, src_h).and_then(|y| {
-                Ok((y, self.cv_texture(frame.pixel_buffer, uv_format, 1, src_w / 2, src_h / 2)?))
+            let textures = self.cv_texture(frame.pixel_buffer, y_format, 0, coded_w, coded_h).and_then(|y| {
+                Ok((y, self.cv_texture(frame.pixel_buffer, uv_format, 1, uv_w, uv_h)?))
             });
             match textures {
                 Ok(((y_cv, y_tex_ptr), (uv_cv, uv_ptr))) => {
@@ -1136,6 +1209,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                         Some([y_cv, uv_cv]),
                         src_w,
                         src_h,
+                        coded_w,
+                        coded_h,
+                        frame.crop_x,
+                        frame.crop_y,
                         dst_w,
                         dst_h,
                         adjust,
@@ -1170,6 +1247,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                         None,
                         src_w,
                         src_h,
+                        coded_w,
+                        coded_h,
+                        frame.crop_x,
+                        frame.crop_y,
                         dst_w,
                         dst_h,
                         adjust,
@@ -1198,8 +1279,16 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 } else {
                     (MTL_R8_UNORM, MTL_RG8_UNORM)
                 };
-                let (y_cv, y_ptr) = self.cv_texture(frame.pixel_buffer, yf, 0, frame.width, frame.height)?;
-                let (uv_cv, uv_ptr) = self.cv_texture(frame.pixel_buffer, uvf, 1, frame.width / 2, frame.height / 2)?;
+                let plane0_w = unsafe { CVPixelBufferGetWidthOfPlane(frame.pixel_buffer, 0) as u32 };
+                let plane0_h = unsafe { CVPixelBufferGetHeightOfPlane(frame.pixel_buffer, 0) as u32 };
+                let coded_w = if plane0_w > 0 { plane0_w } else { frame.coded_width.max(frame.width) };
+                let coded_h = if plane0_h > 0 { plane0_h } else { frame.coded_height.max(frame.height) };
+                let plane1_w = unsafe { CVPixelBufferGetWidthOfPlane(frame.pixel_buffer, 1) as u32 };
+                let plane1_h = unsafe { CVPixelBufferGetHeightOfPlane(frame.pixel_buffer, 1) as u32 };
+                let uv_w = if plane1_w > 0 { plane1_w } else { coded_w.div_ceil(2) };
+                let uv_h = if plane1_h > 0 { plane1_h } else { coded_h.div_ceil(2) };
+                let (y_cv, y_ptr) = self.cv_texture(frame.pixel_buffer, yf, 0, coded_w, coded_h)?;
+                let (uv_cv, uv_ptr) = self.cv_texture(frame.pixel_buffer, uvf, 1, uv_w, uv_h)?;
                 self.encode(
                     &target,
                     None,
@@ -1208,6 +1297,10 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                     Some([y_cv, uv_cv]),
                     frame.width,
                     frame.height,
+                    coded_w,
+                    coded_h,
+                    frame.crop_x,
+                    frame.crop_y,
                     width,
                     height,
                     ColorAdjust::default(),
@@ -1279,6 +1372,90 @@ fragment float4 hud_fragment(HudVSOut in [[stage_in]],
                 pixel_buffer: pb,
                 width,
                 height,
+                coded_width: width,
+                coded_height: height,
+                crop_x: 0,
+                crop_y: 0,
+                pixel_format: PIXEL_FORMAT_NV12_VIDEO,
+                decoded_at: std::time::Instant::now(),
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn make_padded_test_frame(
+            &self,
+            coded_width: u32,
+            coded_height: u32,
+            crop_x: u32,
+            crop_y: u32,
+            active_width: u32,
+            active_height: u32,
+        ) -> RendererResult<DecodedFrame> {
+            let attrs = unsafe {
+                let k1 = cf_string("IOSurfaceProperties");
+                let v1 = empty_dict();
+                let k2 = cf_string("MetalCompatibility");
+                let pairs = [(k1, v1), (k2, kCFBooleanTrue)];
+                let d = make_dict(&pairs);
+                release(k1);
+                release(v1);
+                release(k2);
+                d
+            };
+            let mut pb: CVPixelBufferRef = ptr::null_mut();
+            let status = unsafe {
+                CVPixelBufferCreate(
+                    K_CF_ALLOCATOR_DEFAULT,
+                    coded_width as usize,
+                    coded_height as usize,
+                    PIXEL_FORMAT_NV12_VIDEO,
+                    attrs,
+                    &mut pb,
+                )
+            };
+            release(attrs);
+            if status != 0 || pb.is_null() {
+                return Err(format!("CVPixelBufferCreate failed ({status})"));
+            }
+            let locked = unsafe { CVPixelBufferLockBaseAddress(pb, 0) };
+            if locked != 0 {
+                release(pb.cast());
+                return Err("lock failed".to_string());
+            }
+            unsafe {
+                let plane0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
+                let bpr0 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                let plane1 = CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>();
+                let bpr1 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                let h0 = CVPixelBufferGetHeightOfPlane(pb, 0);
+                let h1 = CVPixelBufferGetHeightOfPlane(pb, 1);
+                let w1 = CVPixelBufferGetWidthOfPlane(pb, 1);
+                let x0 = crop_x as usize;
+                let y0 = crop_y as usize;
+                let x1 = (crop_x + active_width).min(coded_width) as usize;
+                let y1 = (crop_y + active_height).min(coded_height) as usize;
+                for y in 0..h0 {
+                    for x in 0..coded_width as usize {
+                        let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                        *plane0.add(y * bpr0 + x) = if inside { 210 } else { 16 };
+                    }
+                }
+                for y in 0..h1 {
+                    for x in 0..w1 {
+                        *plane1.add(y * bpr1 + x * 2) = 128;
+                        *plane1.add(y * bpr1 + x * 2 + 1) = 128;
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+            }
+            Ok(DecodedFrame {
+                pixel_buffer: pb,
+                width: active_width,
+                height: active_height,
+                coded_width,
+                coded_height,
+                crop_x,
+                crop_y,
                 pixel_format: PIXEL_FORMAT_NV12_VIDEO,
                 decoded_at: std::time::Instant::now(),
             })
@@ -2802,5 +2979,107 @@ mod tests {
         assert_eq!(renderer.zero_copy_textures, (burst * 2) as u64);
         release_test_frame(&frame);
         drop(renderer);
+    }
+
+    #[test]
+    fn crop_uv_transform_identity_and_insets_cropped_edges() {
+        assert_eq!(crop_uv_transform(2560, 1600, 0, 0, 2560, 1600), ([1.0, 1.0], [0.0, 0.0]));
+
+        let (scale, offset) = crop_uv_transform(3392, 2112, 0, 0, 3360, 2100);
+        assert_eq!(offset, [0.0, 0.0]);
+        assert!((scale[0] - 3359.0 / 3392.0).abs() < 1e-6);
+        assert!((scale[1] - 2099.0 / 2112.0).abs() < 1e-6);
+
+        let (c_scale, c_offset) = crop_uv_transform(3392, 2112, 16, 6, 3360, 2100);
+        assert!((c_offset[0] - 17.0 / 3392.0).abs() < 1e-6);
+        assert!((c_offset[1] - 7.0 / 2112.0).abs() < 1e-6);
+        assert!((c_offset[0] + c_scale[0] - 3375.0 / 3392.0).abs() < 1e-6);
+        assert!((c_offset[1] + c_scale[1] - 2105.0 / 2112.0).abs() < 1e-6);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uniforms_for_cropped_av1_fills_16x10_viewport() {
+        let (u, fills) = MetalRenderer::uniforms_for(
+            3360,
+            2100,
+            3392,
+            2112,
+            0,
+            0,
+            3024,
+            1890,
+            ColorAdjust::default(),
+            false,
+            false,
+        );
+        assert!(fills, "cropped 3360x2100 stream must fill 3024x1890 (16:10) viewport");
+        assert!((u.quad_scale[0] - 1.0).abs() < 1e-5);
+        assert!((u.quad_scale[1] - 1.0).abs() < 1e-5);
+        assert!((u.uv_scale[0] - 3359.0 / 3392.0).abs() < 1e-6);
+        assert!((u.uv_scale[1] - 2099.0 / 2112.0).abs() < 1e-6);
+        assert_eq!(u.uv_offset, [0.0, 0.0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_offscreen_crops_amd_av1_3392x2112_padding_without_black_edges() {
+        let mut renderer = MetalRenderer::new().expect("renderer");
+        let frame = renderer
+            .make_padded_test_frame(3392, 2112, 0, 0, 3360, 2100)
+            .expect("padded frame");
+        let dst_w = 1600usize;
+        let dst_h = 1000usize;
+        let tex = renderer.render_offscreen(&frame, dst_w as u32, dst_h as u32).expect("offscreen");
+        let pixels = renderer.readback_bgra(&tex);
+        release_test_frame(&frame);
+
+        let sample_r = |x: usize, y: usize| pixels[(y * dst_w + x) * 4 + 2];
+        for (label, x, y) in [
+            ("top-left", 0, 0),
+            ("top-mid", dst_w / 2, 0),
+            ("top-right", dst_w - 1, 0),
+            ("mid-left", 0, dst_h / 2),
+            ("center", dst_w / 2, dst_h / 2),
+            ("mid-right", dst_w - 1, dst_h / 2),
+            ("bottom-left", 0, dst_h - 1),
+            ("bottom-mid", dst_w / 2, dst_h - 1),
+            ("bottom-right", dst_w - 1, dst_h - 1),
+        ] {
+            let r = sample_r(x, y);
+            assert!(
+                r >= 200,
+                "expected {label} ({x},{y}) to render bright active content without black padding or bleed, got R={r}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_offscreen_crops_centered_clean_aperture_without_edge_bleed() {
+        let mut renderer = MetalRenderer::new().expect("renderer");
+        let frame = renderer
+            .make_padded_test_frame(672, 412, 16, 6, 640, 400)
+            .expect("centered clean aperture frame");
+        let dst_w = 640usize;
+        let dst_h = 400usize;
+        let tex = renderer.render_offscreen(&frame, dst_w as u32, dst_h as u32).expect("offscreen");
+        let pixels = renderer.readback_bgra(&tex);
+        release_test_frame(&frame);
+
+        let sample_r = |x: usize, y: usize| pixels[(y * dst_w + x) * 4 + 2];
+        for (label, x, y) in [
+            ("top-left", 0, 0),
+            ("top-right", dst_w - 1, 0),
+            ("bottom-left", 0, dst_h - 1),
+            ("bottom-right", dst_w - 1, dst_h - 1),
+            ("center", dst_w / 2, dst_h / 2),
+        ] {
+            let r = sample_r(x, y);
+            assert!(
+                r >= 200,
+                "expected {label} ({x},{y}) to be bright without padding bleed, got R={r}"
+            );
+        }
     }
 }

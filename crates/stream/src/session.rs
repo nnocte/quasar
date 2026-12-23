@@ -1694,12 +1694,17 @@ fn run_vt_decode_worker(
                     match created {
                         Ok(d) => {
                             let (w, h) = d.dimensions();
+                            let (cw, ch) = d.coded_dimensions();
                             let tag = match p {
                                 DecodeParams::H264 { .. } => "h264",
                                 DecodeParams::Hevc { .. } => "hevc",
                                 DecodeParams::Av1 { .. } => "av1",
                             };
-                            inner.log(format!("[vt] {tag} session created {w}x{h}"));
+                            if (cw, ch) != (w, h) && cw > 0 && ch > 0 {
+                                inner.log(format!("[vt] {tag} session created {w}x{h} (coded {cw}x{ch})"));
+                            } else {
+                                inner.log(format!("[vt] {tag} session created {w}x{h}"));
+                            }
                             for (prop, status) in d.property_statuses().warnings() {
                                 inner.log(format!("[vt] {tag} property {prop} failed ({status})"));
                             }

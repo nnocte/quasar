@@ -75,6 +75,27 @@ pub struct CGSizeI32 {
     pub height: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CvPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CvSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CvRect {
+    pub origin: CvPoint,
+    pub size: CvSize,
+}
+
 pub const PIXEL_FORMAT_NV12_VIDEO: u32 = u32::from_be_bytes(*b"420v");
 pub const PIXEL_FORMAT_NV12_FULL: u32 = u32::from_be_bytes(*b"420f");
 pub const PIXEL_FORMAT_P010_VIDEO: u32 = u32::from_be_bytes(*b"x420");
@@ -151,6 +172,10 @@ mod macos {
             format_description_out: *mut CMFormatDescriptionRef,
         ) -> OSStatus;
         pub fn CMVideoFormatDescriptionGetDimensions(desc: CMFormatDescriptionRef) -> CGSizeI32;
+        pub fn CMVideoFormatDescriptionGetCleanAperture(
+            desc: CMFormatDescriptionRef,
+            origin_is_at_top_left: u8,
+        ) -> CvRect;
 
         pub fn CMBlockBufferCreateWithMemoryBlock(
             alloc: CFAllocatorRef,
@@ -182,6 +207,7 @@ mod macos {
 
         pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
         pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
+        pub fn CVImageBufferGetCleanRect(pb: CVPixelBufferRef) -> CvRect;
         pub fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;
         pub fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
         pub fn CVPixelBufferGetHeightOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
