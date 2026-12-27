@@ -1737,6 +1737,7 @@ pub struct Shared {
     pub facets: Facets,
     pub subscriptions_count: usize,
     pub launch_stage: Option<String>,
+    pub launch_queue: Option<QueueStateInfo>,
     pub launching_game: Option<GameSummary>,
     pub launch_started_at: Option<Instant>,
     pub toasts: Vec<Toast>,
@@ -1897,6 +1898,7 @@ pub enum Command {
     InstallUpdate,
     InternalSessionReady(Box<AuthSession>),
     InternalLaunchFinished {
+        launch_gen: u64,
         session: Option<Box<AuthSession>>,
         handle: Option<Box<StreamHandle>>,
     },
@@ -1933,6 +1935,7 @@ pub fn spawn_worker(
         let mut qr_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
         let qr_gen = Arc::new(AtomicU64::new(0));
         let mut launch_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
+        let launch_gen = Arc::new(AtomicU64::new(0));
         let awdl_mgr = Arc::new(AwdlManager::new());
         let library_req_seq = Arc::new(AtomicU64::new(0));
         let install_req_seq = Arc::new(AtomicU64::new(0));
@@ -1992,21 +1995,26 @@ pub fn spawn_worker(
                     session = Some(*sess);
                 }
                 Command::InternalLaunchFinished {
+                    launch_gen: finished_gen,
                     session: ret_sess,
                     handle,
                 } => {
-                    launch_cancel = None;
-                    if let Some(s) = ret_sess {
-                        session = Some(*s);
-                    }
-                    if let Some(h) = handle {
-                        if let Some(prev) = stream_handle.take() {
-                            prev.detach().await;
+                    if finished_gen == launch_gen.load(Ordering::Acquire) {
+                        launch_cancel = None;
+                        if let Some(s) = ret_sess {
+                            session = Some(*s);
                         }
-                        stream_handle = Some(*h);
+                        if let Some(h) = handle {
+                            if let Some(prev) = stream_handle.take() {
+                                prev.detach().await;
+                            }
+                            stream_handle = Some(*h);
+                        }
+                        publish_stream_parts(&shared, &mut stream_handle);
+                        ui_wake();
+                    } else if let Some(h) = handle {
+                        h.detach().await;
                     }
-                    publish_stream_parts(&shared, &mut stream_handle);
-                    ui_wake();
                 }
                 Command::Restore => {
                     set_phase(&shared, Phase::Restoring);
@@ -2104,6 +2112,10 @@ pub fn spawn_worker(
                     if let Some(tx) = qr_cancel.take() {
                         let _ = tx.send(true);
                     }
+                    if let Some(tx) = launch_cancel.take() {
+                        launch_gen.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx.send(true);
+                    }
                     if let Some(mut s) = session.take() {
                         client.logout(&mut s).await;
                     }
@@ -2141,6 +2153,7 @@ pub fn spawn_worker(
                         g.queued_images.clear();
                         g.launching_game = None;
                         g.launch_stage = None;
+                        g.launch_queue = None;
                         g.launch_started_at = None;
                         g.stream_parts = None;
                         g.active_session = None;
@@ -2469,11 +2482,13 @@ pub fn spawn_worker(
                     if let Some(prev) = stream_handle.take() {
                         prev.detach().await;
                     }
+                    let this_gen = launch_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     {
                         let mut g = shared.lock().unwrap();
                         let game = g.find_game(app_id);
                         g.phase = Phase::Launching;
                         g.launch_started_at = Some(Instant::now());
+                        g.launch_queue = None;
                         g.launch_stage = Some(if force_new {
                             "Ending previous session...".into()
                         } else {
@@ -2489,26 +2504,47 @@ pub fn spawn_worker(
                     let wake2 = ui_wake.clone();
                     let client2 = client.clone();
                     let internal_tx_l = internal_tx.clone();
+                    let launch_gen_l = launch_gen.clone();
                     tokio::spawn(async move {
                         let mut cancel_rx_phase1 = cancel_rx.clone();
                         let shared_stage = shared2.clone();
                         let wake_stage = wake2.clone();
+                        let gen_stage = launch_gen_l.clone();
                         let launch_fut = launch_streaming_session_with_options(
                             &client2,
                             &mut sess,
                             app_id,
                             force_new,
                             move |stage| {
-                                let text = match stage {
-                                    LaunchStage::TerminatingPrevious => "Terminating previous session...",
-                                    LaunchStage::Resuming => "Resuming warm machine...",
-                                    LaunchStage::ConnectingRealtime => "Connecting realtime queue...",
-                                    LaunchStage::Enqueued => "Queued - waiting for a machine...",
-                                    LaunchStage::WaitingForMachine => "Waiting for a machine...",
-                                    LaunchStage::Starting => "Starting your machine...",
-                                    LaunchStage::FetchingDetails => "Syncing stream...",
+                                if gen_stage.load(Ordering::Acquire) != this_gen {
+                                    return;
+                                }
+                                let (queue_info, text) = match stage {
+                                    LaunchStage::TerminatingPrevious => (None, "Terminating previous session..."),
+                                    LaunchStage::Resuming => (None, "Resuming warm machine..."),
+                                    LaunchStage::ConnectingRealtime => (None, "Connecting to queue..."),
+                                    LaunchStage::Enqueued => (None, "Joining queue..."),
+                                    LaunchStage::Queued(info) => {
+                                        let label = if info.reconnecting {
+                                            "Reconnecting to queue..."
+                                        } else if info.position == Some(0) {
+                                            "Looking for next available machine..."
+                                        } else if info.position.is_some() {
+                                            "Waiting in queue..."
+                                        } else {
+                                            "Queued - waiting for a machine..."
+                                        };
+                                        (Some(info), label)
+                                    }
+                                    LaunchStage::WaitingForMachine => (None, "Waiting for a machine..."),
+                                    LaunchStage::Starting => (None, "Machine found - starting session..."),
+                                    LaunchStage::FetchingDetails => (None, "Syncing stream..."),
                                 };
-                                shared_stage.lock().unwrap().launch_stage = Some(text.to_string());
+                                {
+                                    let mut g = shared_stage.lock().unwrap();
+                                    g.launch_queue = queue_info;
+                                    g.launch_stage = Some(text.to_string());
+                                }
                                 wake_stage();
                             },
                         );
@@ -2519,30 +2555,41 @@ pub fn spawn_worker(
                         let mut new_handle: Option<StreamHandle> = None;
                         match outcome {
                             Some(result) => {
-                                connect_launched_session(
-                                    result,
-                                    app_id,
-                                    width,
-                                    height,
-                                    &shared2,
-                                    &wake2,
-                                    &mut new_handle,
-                                    cancel_rx,
-                                )
-                                .await;
+                                if launch_gen_l.load(Ordering::Acquire) == this_gen {
+                                    connect_launched_session(
+                                        result,
+                                        app_id,
+                                        width,
+                                        height,
+                                        &shared2,
+                                        &wake2,
+                                        &mut new_handle,
+                                        cancel_rx,
+                                    )
+                                    .await;
+                                }
                             }
                             None => {
+                                let was_queued = shared2.lock().unwrap().launch_queue.is_some();
                                 let _ = client2.dequeue(&mut sess).await;
-                                let mut g = shared2.lock().unwrap();
-                                g.phase = Phase::Library;
-                                g.launch_stage = None;
-                                g.launching_game = None;
-                                g.launch_started_at = None;
-                                g.bg_pause.store(false, Ordering::Release);
-                                g.push_toast(ToastKind::Info, "Launch Cancelled", None);
+                                if launch_gen_l.load(Ordering::Acquire) == this_gen {
+                                    let mut g = shared2.lock().unwrap();
+                                    g.phase = Phase::Library;
+                                    g.launch_stage = None;
+                                    g.launch_queue = None;
+                                    g.launching_game = None;
+                                    g.launch_started_at = None;
+                                    g.bg_pause.store(false, Ordering::Release);
+                                    g.push_toast(
+                                        ToastKind::Info,
+                                        if was_queued { "Left Queue" } else { "Launch Cancelled" },
+                                        None,
+                                    );
+                                }
                             }
                         }
                         let _ = internal_tx_l.send(Command::InternalLaunchFinished {
+                            launch_gen: this_gen,
                             session: Some(Box::new(sess)),
                             handle: new_handle.map(Box::new),
                         });
@@ -2562,11 +2609,13 @@ pub fn spawn_worker(
                     if let Some(prev) = stream_handle.take() {
                         prev.detach().await;
                     }
+                    let this_gen = launch_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     {
                         let mut g = shared.lock().unwrap();
                         let game = g.find_game(app_id);
                         g.phase = Phase::Launching;
                         g.launch_started_at = Some(Instant::now());
+                        g.launch_queue = None;
                         g.launch_stage = Some("Resuming warm machine...".into());
                         g.launching_game = game;
                         g.bg_pause.store(true, Ordering::Release);
@@ -2578,12 +2627,20 @@ pub fn spawn_worker(
                     let wake2 = ui_wake.clone();
                     let client2 = client.clone();
                     let internal_tx_r = internal_tx.clone();
+                    let launch_gen_r = launch_gen.clone();
                     tokio::spawn(async move {
                         let mut cancel_rx_phase1 = cancel_rx.clone();
                         let shared_stage = shared2.clone();
                         let wake_stage = wake2.clone();
+                        let gen_stage = launch_gen_r.clone();
                         let resume_fut = resume_active_session(&client2, &mut sess, &session_id, move |_| {
-                            shared_stage.lock().unwrap().launch_stage = Some("Resuming warm machine...".into());
+                            if gen_stage.load(Ordering::Acquire) != this_gen {
+                                return;
+                            }
+                            let mut g = shared_stage.lock().unwrap();
+                            g.launch_queue = None;
+                            g.launch_stage = Some("Resuming warm machine...".into());
+                            drop(g);
                             wake_stage();
                         });
                         let outcome = tokio::select! {
@@ -2593,33 +2650,39 @@ pub fn spawn_worker(
                         let mut new_handle: Option<StreamHandle> = None;
                         match outcome {
                             Some(res) => {
-                                if res.is_err() {
-                                    let refreshed = client2.check_active_session(&mut sess).await;
-                                    shared2.lock().unwrap().active_session = refreshed;
+                                if launch_gen_r.load(Ordering::Acquire) == this_gen {
+                                    if res.is_err() {
+                                        let refreshed = client2.check_active_session(&mut sess).await;
+                                        shared2.lock().unwrap().active_session = refreshed;
+                                    }
+                                    connect_launched_session(
+                                        res,
+                                        app_id,
+                                        width,
+                                        height,
+                                        &shared2,
+                                        &wake2,
+                                        &mut new_handle,
+                                        cancel_rx,
+                                    )
+                                    .await;
                                 }
-                                connect_launched_session(
-                                    res,
-                                    app_id,
-                                    width,
-                                    height,
-                                    &shared2,
-                                    &wake2,
-                                    &mut new_handle,
-                                    cancel_rx,
-                                )
-                                .await;
                             }
                             None => {
-                                let mut g = shared2.lock().unwrap();
-                                g.phase = Phase::Library;
-                                g.launch_stage = None;
-                                g.launching_game = None;
-                                g.launch_started_at = None;
-                                g.bg_pause.store(false, Ordering::Release);
-                                g.push_toast(ToastKind::Info, "Launch Cancelled", None);
+                                if launch_gen_r.load(Ordering::Acquire) == this_gen {
+                                    let mut g = shared2.lock().unwrap();
+                                    g.phase = Phase::Library;
+                                    g.launch_stage = None;
+                                    g.launch_queue = None;
+                                    g.launching_game = None;
+                                    g.launch_started_at = None;
+                                    g.bg_pause.store(false, Ordering::Release);
+                                    g.push_toast(ToastKind::Info, "Launch Cancelled", None);
+                                }
                             }
                         }
                         let _ = internal_tx_r.send(Command::InternalLaunchFinished {
+                            launch_gen: this_gen,
                             session: Some(Box::new(sess)),
                             handle: new_handle.map(Box::new),
                         });
@@ -2646,6 +2709,15 @@ pub fn spawn_worker(
                 }
                 Command::CancelLaunch => {
                     if let Some(tx) = launch_cancel.take() {
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.launch_stage = Some(if g.launch_queue.is_some() {
+                                "Leaving queue...".into()
+                            } else {
+                                "Cancelling launch...".into()
+                            });
+                        }
+                        ui_wake();
                         let _ = tx.send(true);
                     }
                 }
@@ -2804,7 +2876,12 @@ pub fn spawn_worker(
                     });
                 }
                 Command::ShutdownAwdl => {
+                    // WHY: restore AWDL immediately inside the 40ms exit grace window before any network teardown.
                     awdl_mgr.stop_suppression();
+                    if let Some(tx) = launch_cancel.take() {
+                        launch_gen.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx.send(true);
+                    }
                 }
                 Command::CheckForUpdates => {
                     {
@@ -2949,6 +3026,7 @@ async fn connect_launched_session(
                 let mut g = shared.lock().unwrap();
                 g.phase = Phase::Library;
                 g.launch_stage = None;
+                g.launch_queue = None;
                 g.launching_game = None;
                 g.launch_started_at = None;
                 g.bg_pause.store(false, Ordering::Release);
@@ -2957,6 +3035,7 @@ async fn connect_launched_session(
             }
             {
                 let mut g = shared.lock().unwrap();
+                g.launch_queue = None;
                 g.launch_stage = Some("Connecting to streaming gateway...".into());
             }
             ui_wake();
@@ -2993,6 +3072,7 @@ async fn connect_launched_session(
                     let mut g = shared.lock().unwrap();
                     g.phase = Phase::Library;
                     g.launch_stage = None;
+                    g.launch_queue = None;
                     g.launching_game = None;
                     g.launch_started_at = None;
                     g.bg_pause.store(false, Ordering::Release);
@@ -3004,6 +3084,7 @@ async fn connect_launched_session(
                     let mut g = shared.lock().unwrap();
                     g.phase = Phase::Library;
                     g.launch_stage = None;
+                    g.launch_queue = None;
                     g.launching_game = None;
                     g.launch_started_at = None;
                     g.bg_pause.store(false, Ordering::Release);
@@ -3088,6 +3169,7 @@ async fn connect_launched_session(
                 let mut g = shared.lock().unwrap();
                 g.phase = Phase::Library;
                 g.launch_stage = None;
+                g.launch_queue = None;
                 g.launching_game = None;
                 g.launch_started_at = None;
                 g.bg_pause.store(false, Ordering::Release);
@@ -3099,6 +3181,7 @@ async fn connect_launched_session(
                 let mut g = shared.lock().unwrap();
                 g.phase = Phase::Library;
                 g.launch_stage = None;
+                g.launch_queue = None;
                 g.launching_game = None;
                 g.launch_started_at = None;
                 g.bg_pause.store(false, Ordering::Release);
@@ -3110,6 +3193,7 @@ async fn connect_launched_session(
             let mut g = shared.lock().unwrap();
             g.phase = Phase::Streaming;
             g.launch_stage = None;
+            g.launch_queue = None;
             g.launching_game = None;
             g.launch_started_at = None;
             g.active_session = Some(ActiveSessionInfo {
@@ -3122,10 +3206,12 @@ async fn connect_launched_session(
             let mut g = shared.lock().unwrap();
             g.phase = Phase::Library;
             g.launch_stage = None;
+            g.launch_queue = None;
             g.launching_game = None;
             g.launch_started_at = None;
             g.bg_pause.store(false, Ordering::Release);
-            g.push_toast(ToastKind::Error, "Launch Failed", Some(e.to_string()));
+            let detail = if e.message.is_empty() { e.to_string() } else { e.message };
+            g.push_toast(ToastKind::Error, "Launch Failed", Some(detail));
         }
     }
 }

@@ -185,8 +185,8 @@ impl ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-fn err_from(status: u16, body: Option<&Value>) -> ApiError {
-    let (message, details) = match body {
+fn err_from(status: u16, body: Option<&Value>, retry_after_secs: Option<u64>) -> ApiError {
+    let (mut message, details) = match body {
         Some(v @ Value::Object(_)) => {
             let msg = v
                 .get("message")
@@ -201,6 +201,14 @@ fn err_from(status: u16, body: Option<&Value>) -> ApiError {
         }
         _ => ("Unexpected upstream error".to_string(), None),
     };
+    if status == 429 && (message.is_empty() || message == "Unexpected upstream error") {
+        message = match retry_after_secs {
+            Some(secs) if secs > 0 => {
+                format!("Rate limited by Boosteroid. Please wait {secs}s before trying again.")
+            }
+            _ => "Rate limited by Boosteroid. Please wait a few minutes before trying again.".to_string(),
+        };
+    }
     let code_text = format!("{} {}", message, body.map(|b| b.to_string()).unwrap_or_default());
     ApiError {
         status,
@@ -318,15 +326,6 @@ impl BoosteroidClient {
         Ok(v)
     }
 
-    pub(crate) async fn request_readonly(
-        &self,
-        session: &AuthSession,
-        method: reqwest::Method,
-        path: &str,
-    ) -> ApiResult<Value> {
-        self.request_once(session, method, path, None).await
-    }
-
     async fn request_once(
         &self,
         session: &AuthSession,
@@ -349,11 +348,16 @@ impl BoosteroidClient {
             error_code: None,
         })?;
         let status = resp.status().as_u16();
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let parsed: Option<Value> = resp.json::<Value>().await.ok();
         if (200..300).contains(&(status as i32)) {
             Ok(parsed.unwrap_or(Value::Null))
         } else {
-            Err(err_from(status, parsed.as_ref()))
+            Err(err_from(status, parsed.as_ref(), retry_after_secs))
         }
     }
 
@@ -418,9 +422,14 @@ impl BoosteroidClient {
             error_code: None,
         })?;
         let status = resp.status().as_u16();
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let parsed: Option<Value> = resp.json::<Value>().await.ok();
         if !(200..300).contains(&(status as i32)) {
-            let e = err_from(status, parsed.as_ref());
+            let e = err_from(status, parsed.as_ref(), retry_after_secs);
             log::info!("[api] refresh failed status={} code={:?} msg={}", e.status, e.code(), e.message);
             return Err(e);
         }
@@ -859,13 +868,13 @@ impl BoosteroidClient {
         Ok(quasar_protocol::launch::unwrap_record(&data))
     }
 
-    pub async fn start_v2(&self, session: &mut AuthSession, app_id: u64, session_token: &str) -> ApiResult<Value> {
+    pub async fn start_v2(&self, session: &mut AuthSession, session_token: &str) -> ApiResult<Value> {
         let data = self
             .request(
                 session,
                 reqwest::Method::POST,
                 "/api/v2/streaming/session/start",
-                Some(serde_json::json!({"appId": app_id, "sessionToken": session_token})),
+                Some(serde_json::json!({"sessionToken": session_token})),
             )
             .await?;
         Ok(quasar_protocol::launch::unwrap_record(&data))

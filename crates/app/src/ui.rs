@@ -12,7 +12,7 @@ use crate::widgets::{
 };
 use crate::updater::{github_repo_url, UpdateState, CURRENT_VERSION};
 use quasar_api::client::QR_LOGIN_TIMEOUT;
-use quasar_protocol::launch::truncate_utf8;
+use quasar_protocol::launch::{format_elapsed_duration, format_queue_eta, truncate_utf8};
 use quasar_protocol::stream_options::{
     option_for_preset, snap_auto_resolution, AspectRatio, EncodingPreset, QualityPreset, ResolutionPreset,
     MAX_STREAM_BITRATE_MBPS, MIN_STREAM_BITRATE_MBPS, RESOLUTION_OPTIONS,
@@ -4106,6 +4106,27 @@ fn draw_settings_tab(
     }
 }
 
+fn paint_throttled_spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let center = rect.center();
+    let radius = (size * 0.5 - 1.5).max(2.0);
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let start_angle = time * std::f32::consts::TAU * 0.85;
+    let sweep = std::f32::consts::TAU * 0.72;
+    let steps = 16usize;
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let angle = start_angle + sweep * (i as f32 / steps as f32);
+            pos2(center.x + radius * angle.cos(), center.y + radius * angle.sin())
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.75, color)));
+}
+
 fn draw_launch_splash(
     root: &mut egui::Ui,
     g: &mut Shared,
@@ -4115,7 +4136,13 @@ fn draw_launch_splash(
     launch_h: u32,
 ) {
     let ctx = root.ctx().clone();
-    ctx.request_repaint_after(Duration::from_millis(32));
+    let queue_info = g.launch_queue.clone();
+    // WHY: throttle spinner repaints to 10 Hz during long queue waits to keep CPU/GPU idle.
+    ctx.request_repaint_after(if queue_info.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(32)
+    });
 
     let stage_text = g.launch_stage.as_deref().unwrap_or("Preparing session...").to_string();
     let stage_step: usize = if stage_text.contains("first video frame") {
@@ -4127,15 +4154,29 @@ fn draw_launch_splash(
         || stage_text.contains("Resuming")
     {
         3
-    } else if stage_text.contains("Starting") {
+    } else if stage_text.contains("Starting") || stage_text.contains("starting session") {
         2
-    } else if stage_text.contains("machine") || stage_text.contains("Queued") {
+    } else if queue_info.as_ref().is_some_and(|q| q.position == Some(0))
+        || stage_text.contains("Looking for next")
+        || stage_text.contains("Waiting for a machine")
+    {
         1
     } else {
         0
     };
 
     let elapsed_secs = g.launch_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let elapsed_text = format_elapsed_duration(elapsed_secs);
+    let header_title = if queue_info.is_some() {
+        "Waiting in Queue"
+    } else {
+        "Launching Session"
+    };
+    let cancel_label = if queue_info.is_some() {
+        "Leave Queue"
+    } else {
+        "Cancel Launch"
+    };
     let launching_game = g.launching_game.clone();
     let platform_label = launching_game
         .as_ref()
@@ -4166,7 +4207,7 @@ fn draw_launch_splash(
             let card_w = 468.0_f32.min(full.width() - 48.0).max(340.0);
             let inner_w = card_w - 48.0;
 
-            let default_est_h = 496.0;
+            let default_est_h = if queue_info.is_some() { 568.0 } else { 496.0 };
             let card_h = if ui.last_splash_h > 100.0 {
                 ui.last_splash_h
             } else {
@@ -4197,9 +4238,9 @@ fn draw_launch_splash(
                             centered_row(m, 24.0, |top| {
                                 let (emblem_r, _) = top.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                                 draw_brand_emblem(top, emblem_r);
-                                top.label(semibold("Launching Session", 13.0).color(TEXT_SECONDARY));
+                                top.label(semibold(header_title, 13.0).color(TEXT_SECONDARY));
                                 top.with_layout(Layout::right_to_left(Align::Center), |r| {
-                                    r.label(mono(format!("{elapsed_secs}s"), 11.5).color(TEXT_MUTED));
+                                    r.label(mono(&elapsed_text, 11.5).color(TEXT_MUTED));
                                 });
                             });
                             m.add_space(16.0);
@@ -4294,6 +4335,104 @@ fn draw_launch_splash(
                                 );
                             }
 
+                            if let Some(q) = &queue_info {
+                                m.add_space(14.0);
+                                Frame::new()
+                                    .fill(BG_VOID)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if q.reconnecting { BRAND_AMBER } else { BORDER_SUBTLE },
+                                    ))
+                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .show(m, |box_ui| {
+                                        let panel_w = (inner_w - 28.0).max(200.0);
+                                        box_ui.set_width(panel_w);
+                                        match q.position {
+                                            Some(pos) if pos > 0 => {
+                                                let eta_label = q
+                                                    .eta_secs
+                                                    .map(format_queue_eta)
+                                                    .unwrap_or_else(|| "Calculating...".into());
+                                                let (metrics_rect, _) =
+                                                    box_ui.allocate_exact_size(vec2(panel_w, 42.0), Sense::hover());
+                                                let half_w = panel_w * 0.5;
+                                                let left_cx = metrics_rect.left() + half_w * 0.5;
+                                                let right_cx = metrics_rect.left() + half_w + half_w * 0.5;
+                                                let div_x = (metrics_rect.left() + half_w).round();
+                                                let p = box_ui.painter();
+                                                p.text(
+                                                    pos2(left_cx, metrics_rect.top() + 8.0),
+                                                    Align2::CENTER_CENTER,
+                                                    "POSITION IN QUEUE",
+                                                    FontId::new(9.5, semibold_family()),
+                                                    TEXT_MUTED,
+                                                );
+                                                p.text(
+                                                    pos2(left_cx, metrics_rect.top() + 29.0),
+                                                    Align2::CENTER_CENTER,
+                                                    format!("#{pos}"),
+                                                    FontId::new(19.0, FontFamily::Monospace),
+                                                    ACCENT_BRIGHT,
+                                                );
+                                                p.line_segment(
+                                                    [
+                                                        pos2(div_x, metrics_rect.top() + 4.0),
+                                                        pos2(div_x, metrics_rect.bottom() - 4.0),
+                                                    ],
+                                                    Stroke::new(1.0, BORDER_SUBTLE),
+                                                );
+                                                p.text(
+                                                    pos2(right_cx, metrics_rect.top() + 8.0),
+                                                    Align2::CENTER_CENTER,
+                                                    "ESTIMATED WAIT",
+                                                    FontId::new(9.5, semibold_family()),
+                                                    TEXT_MUTED,
+                                                );
+                                                p.text(
+                                                    pos2(right_cx, metrics_rect.top() + 29.0),
+                                                    Align2::CENTER_CENTER,
+                                                    eta_label,
+                                                    FontId::new(19.0, FontFamily::Monospace),
+                                                    TEXT_PRIMARY,
+                                                );
+                                            }
+                                            Some(0) => {
+                                                box_ui.vertical_centered(|v| {
+                                                    v.label(semibold("NEXT IN LINE", 9.5).color(TEXT_MUTED));
+                                                    v.add_space(2.0);
+                                                    v.label(
+                                                        semibold("Looking for next available machine", 13.0)
+                                                            .color(ACCENT_BRIGHT),
+                                                    );
+                                                });
+                                            }
+                                            _ => {
+                                                box_ui.vertical_centered(|v| {
+                                                    v.label(semibold("IN QUEUE", 9.5).color(TEXT_MUTED));
+                                                    v.add_space(2.0);
+                                                    v.label(
+                                                        semibold("Waiting for queue position...", 12.5)
+                                                            .color(TEXT_SECONDARY),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                        if q.reconnecting {
+                                            box_ui.add_space(6.0);
+                                            box_ui.vertical_centered(|v| {
+                                                v.label(
+                                                    RichText::new(
+                                                        "Connection interrupted - reconnecting without losing your spot",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(BRAND_AMBER),
+                                                );
+                                            });
+                                        }
+                                    });
+                            }
+
                             m.add_space(14.0);
                             m.horizontal(|row| {
                                 let g_txt = row.painter().layout_no_wrap(
@@ -4303,7 +4442,7 @@ fn draw_launch_splash(
                                 );
                                 let pad = ((inner_w - g_txt.size().x - 22.0) * 0.5).max(0.0);
                                 row.add_space(pad);
-                                row.add(egui::Spinner::new().size(14.0).color(TEXT_SECONDARY));
+                                paint_throttled_spinner(row, 14.0, TEXT_SECONDARY);
                                 row.label(semibold(&stage_text, 12.5).color(TEXT_PRIMARY));
                             });
 
@@ -4321,7 +4460,7 @@ fn draw_launch_splash(
                             if action_button(
                                 m,
                                 Some(icons::X),
-                                "Cancel Launch",
+                                cancel_label,
                                 ButtonKind::Danger,
                                 vec2(0.0, 34.0),
                             )
@@ -5134,5 +5273,111 @@ mod tests {
             rp.x > 480.0 && rp.x < 720.0 && rp.y > 330.0 && rp.y < 510.0,
             "Restoring session panel must be centered horizontally & vertically (pos={rp:?})"
         );
+    }
+
+    #[test]
+    fn launch_splash_displays_live_queue_position_eta_next_in_line_and_reconnect() {
+        use quasar_api::launch::QueueStateInfo;
+
+        let ctx = egui::Context::default();
+        install_fonts_and_theme(&ctx);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
+        let shared = Arc::new(Mutex::new(Shared {
+            phase: Phase::Launching,
+            launching_game: Some(sample_game(1, "Cyberpunk 2077", None, false)),
+            launch_stage: Some("Waiting in queue...".into()),
+            launch_queue: Some(QueueStateInfo {
+                position: Some(42),
+                eta_secs: Some(900),
+                reconnecting: false,
+            }),
+            launch_started_at: Some(Instant::now()),
+            settings: Some(SettingsFile::default()),
+            ..Shared::default()
+        }));
+        let mut ui_state = UiState::default();
+
+        let mut render = |t: f64| -> (Vec<(String, f32)>, Duration) {
+            let mut texts = Vec::new();
+            let mut delay = Duration::ZERO;
+            for pass in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 900.0))),
+                    time: Some(t + pass as f64 * 0.1),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |root| {
+                    draw(root, &shared, &cmd_tx, &mut ui_state, 2560, 1600);
+                });
+                delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(Duration::MAX);
+                texts = collect_texts(&out.shapes);
+                out.textures_delta.clear();
+            }
+            (texts, delay)
+        };
+
+        let (queued_texts, queued_delay) = render(1.0);
+        for needle in [
+            "Waiting in Queue",
+            "POSITION IN QUEUE",
+            "#42",
+            "ESTIMATED WAIT",
+            "~15 min",
+            "Leave Queue",
+        ] {
+            assert!(
+                queued_texts.iter().any(|(t, _)| t == needle),
+                "missing '{needle}' in queued splash: {queued_texts:#?}"
+            );
+        }
+        assert!(!queued_texts.iter().any(|(t, _)| t.contains('·')));
+        assert!(
+            queued_delay >= Duration::from_millis(80),
+            "queued splash should throttle spinner repaints to ~10 Hz (delay={queued_delay:?})"
+        );
+        let header_x = queued_texts
+            .iter()
+            .find(|(t, _)| t == "Waiting in Queue")
+            .map(|(_, x)| *x)
+            .unwrap();
+        assert!(
+            header_x > 360.0 && header_x < 560.0,
+            "Queued splash card must stay centered (header_x={header_x})"
+        );
+
+        {
+            let mut g = shared.lock().unwrap();
+            g.launch_queue = Some(QueueStateInfo {
+                position: Some(42),
+                eta_secs: Some(900),
+                reconnecting: true,
+            });
+            g.launch_stage = Some("Reconnecting to queue...".into());
+        }
+        let (reconn_texts, _) = render(2.0);
+        assert!(reconn_texts.iter().any(|(t, _)| t == "#42"));
+        assert!(reconn_texts
+            .iter()
+            .any(|(t, _)| t.contains("reconnecting without losing your spot")));
+
+        {
+            let mut g = shared.lock().unwrap();
+            g.launch_queue = Some(QueueStateInfo {
+                position: Some(0),
+                eta_secs: Some(0),
+                reconnecting: false,
+            });
+            g.launch_stage = Some("Looking for next available machine...".into());
+        }
+        let (next_texts, _) = render(3.0);
+        assert!(next_texts.iter().any(|(t, _)| t == "NEXT IN LINE"));
+        assert!(next_texts
+            .iter()
+            .any(|(t, _)| t == "Looking for next available machine"));
+        assert!(!next_texts.iter().any(|(t, _)| t == "#0"));
     }
 }

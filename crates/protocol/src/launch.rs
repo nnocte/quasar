@@ -498,6 +498,182 @@ pub fn unwrap_record(data: &Value) -> Value {
     data.clone()
 }
 
+// === Queue Realtime WebSocket Protocol ===
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueWsEvent {
+    Pong,
+    QueueAdded,
+    QueueState {
+        position: u32,
+        eta_secs: u32,
+    },
+    QueueStart {
+        token: String,
+        app_id: Option<u64>,
+    },
+    QueueCanceled,
+    QueueRemoved {
+        reason: Option<String>,
+    },
+    QueueUnavailable {
+        reason: Option<String>,
+    },
+    SessionCreated,
+    SessionStarted,
+    WebsocketClosed {
+        reason: String,
+    },
+    Other,
+}
+
+fn json_to_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)),
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<u64>()
+                .ok()
+                .or_else(|| t.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64))
+        }
+        _ => None,
+    }
+}
+
+fn json_to_u32(v: &Value) -> Option<u32> {
+    json_to_u64(v).map(|n| n.min(u32::MAX as u64) as u32)
+}
+
+fn json_non_empty_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_reason(value: Option<&Value>) -> Option<String> {
+    let v = value?;
+    if let Some(s) = json_non_empty_str(v) {
+        return Some(s);
+    }
+    v.as_object()
+        .and_then(|m| m.get("reason").or_else(|| m.get("message")))
+        .and_then(json_non_empty_str)
+}
+
+pub fn parse_queue_ws_message(text: &str) -> Option<QueueWsEvent> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("pong") {
+        return Some(QueueWsEvent::Pong);
+    }
+    let root: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = root.as_object()?;
+    let msg_type = obj.get("type").and_then(|v| v.as_str()).map(str::trim)?.to_ascii_lowercase();
+    if msg_type == "pong" {
+        return Some(QueueWsEvent::Pong);
+    }
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let value = obj.get("value");
+
+    match msg_type.as_str() {
+        "queue" => match action.as_str() {
+            "added" => Some(QueueWsEvent::QueueAdded),
+            "state" => {
+                let v = value?.as_object()?;
+                let position = v.get("position").and_then(json_to_u32)?;
+                let eta_secs = v.get("eta").and_then(json_to_u32).unwrap_or(0);
+                Some(QueueWsEvent::QueueState { position, eta_secs })
+            }
+            "start" => {
+                let v = value?.as_object()?;
+                let token = v
+                    .get("token")
+                    .or_else(|| v.get("sessionToken"))
+                    .and_then(json_non_empty_str)?;
+                let app_id = v
+                    .get("appId")
+                    .or_else(|| v.get("app_id"))
+                    .and_then(json_to_u64);
+                Some(QueueWsEvent::QueueStart { token, app_id })
+            }
+            "canceled" | "cancelled" => Some(QueueWsEvent::QueueCanceled),
+            "removed" => Some(QueueWsEvent::QueueRemoved {
+                reason: extract_reason(value),
+            }),
+            "unavailable" => Some(QueueWsEvent::QueueUnavailable {
+                reason: extract_reason(value),
+            }),
+            _ => Some(QueueWsEvent::Other),
+        },
+        "session" => match action.as_str() {
+            "created" => Some(QueueWsEvent::SessionCreated),
+            "started" => Some(QueueWsEvent::SessionStarted),
+            _ => Some(QueueWsEvent::Other),
+        },
+        "websocket" => match action.as_str() {
+            "closed" => Some(QueueWsEvent::WebsocketClosed {
+                reason: extract_reason(value).unwrap_or_default(),
+            }),
+            _ => Some(QueueWsEvent::Other),
+        },
+        _ => Some(QueueWsEvent::Other),
+    }
+}
+
+pub fn extract_direct_enqueue_token(payload: &Value) -> Option<String> {
+    let check_obj = |obj: &serde_json::Map<String, Value>| -> Option<String> {
+        for key in ["sessionToken", "session_token", "token"] {
+            if let Some(s) = obj.get(key).and_then(json_non_empty_str) {
+                if s.len() >= 8 {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    };
+    let obj = payload.as_object()?;
+    if let Some(tok) = check_obj(obj) {
+        return Some(tok);
+    }
+    obj.get("data").and_then(|v| v.as_object()).and_then(check_obj)
+}
+
+pub fn format_queue_eta(eta_secs: u32) -> String {
+    if eta_secs < 60 {
+        return "< 1 min".to_string();
+    }
+    let total_mins = (eta_secs + 30) / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    match (hours, mins) {
+        (0, m) => format!("~{m} min"),
+        (1, 0) => "~1 hr".to_string(),
+        (h, 0) => format!("~{h} hrs"),
+        (1, m) => format!("~1 hr {m} min"),
+        (h, m) => format!("~{h} hrs {m} min"),
+    }
+}
+
+pub fn format_elapsed_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +751,107 @@ mod tests {
         );
         assert_eq!(streaming_query_for_session("sid1", None), "?sessionId=sid1");
         assert_eq!(streaming_query_for_session("sid1", Some("https://h/x?other=1")), "?sessionId=sid1");
+    }
+
+    #[test]
+    fn parses_boosteroid_queue_ws_events() {
+        assert_eq!(parse_queue_ws_message("pong"), Some(QueueWsEvent::Pong));
+        assert_eq!(parse_queue_ws_message(r#"{"type":"pong"}"#), Some(QueueWsEvent::Pong));
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"added"}"#),
+            Some(QueueWsEvent::QueueAdded)
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"state","value":{"position":47,"eta":840}}"#),
+            Some(QueueWsEvent::QueueState {
+                position: 47,
+                eta_secs: 840,
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"state","value":{"position":"0","eta":"0"}}"#),
+            Some(QueueWsEvent::QueueState {
+                position: 0,
+                eta_secs: 0,
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(
+                r#"{"type":"queue","action":"start","value":{"token":"tok-1234567890","appId":421}}"#
+            ),
+            Some(QueueWsEvent::QueueStart {
+                token: "tok-1234567890".into(),
+                app_id: Some(421),
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"canceled"}"#),
+            Some(QueueWsEvent::QueueCanceled)
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"removed","value":{"reason":"Maintenance"}}"#),
+            Some(QueueWsEvent::QueueRemoved {
+                reason: Some("Maintenance".into()),
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queue","action":"unavailable","value":{"reason":"Region full"}}"#),
+            Some(QueueWsEvent::QueueUnavailable {
+                reason: Some("Region full".into()),
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"session","action":"created"}"#),
+            Some(QueueWsEvent::SessionCreated)
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"session","action":"started"}"#),
+            Some(QueueWsEvent::SessionStarted)
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"websocket","action":"closed","value":"Unauthenticated"}"#),
+            Some(QueueWsEvent::WebsocketClosed {
+                reason: "Unauthenticated".into(),
+            })
+        );
+        assert_eq!(
+            parse_queue_ws_message(r#"{"type":"games","action":"maintanence"}"#),
+            Some(QueueWsEvent::Other)
+        );
+        assert_eq!(parse_queue_ws_message("not json"), None);
+    }
+
+    #[test]
+    fn direct_enqueue_token_only_reads_explicit_fields() {
+        assert_eq!(
+            extract_direct_enqueue_token(&json!({"sessionToken": "tok-12345678"})).as_deref(),
+            Some("tok-12345678")
+        );
+        assert_eq!(
+            extract_direct_enqueue_token(&json!({"data": {"token": "tok-abcdef12"}})).as_deref(),
+            Some("tok-abcdef12")
+        );
+        assert_eq!(
+            extract_direct_enqueue_token(&json!({"nested": {"unrelated": {"token": "should-ignore"}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_eta_and_elapsed_cleanly() {
+        assert_eq!(format_queue_eta(0), "< 1 min");
+        assert_eq!(format_queue_eta(45), "< 1 min");
+        assert_eq!(format_queue_eta(60), "~1 min");
+        assert_eq!(format_queue_eta(750), "~13 min");
+        assert_eq!(format_queue_eta(3600), "~1 hr");
+        assert_eq!(format_queue_eta(4500), "~1 hr 15 min");
+        assert_eq!(format_queue_eta(7200), "~2 hrs");
+        assert_eq!(format_queue_eta(7500), "~2 hrs 5 min");
+
+        assert_eq!(format_elapsed_duration(0), "0s");
+        assert_eq!(format_elapsed_duration(59), "59s");
+        assert_eq!(format_elapsed_duration(60), "1m 00s");
+        assert_eq!(format_elapsed_duration(125), "2m 05s");
+        assert_eq!(format_elapsed_duration(3665), "1h 01m");
     }
 }
