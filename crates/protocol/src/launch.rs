@@ -586,7 +586,7 @@ pub fn parse_queue_ws_message(text: &str) -> Option<QueueWsEvent> {
     let value = obj.get("value");
 
     match msg_type.as_str() {
-        "queue" => match action.as_str() {
+        "queues" | "queue" => match action.as_str() {
             "added" => Some(QueueWsEvent::QueueAdded),
             "state" => {
                 let v = value?.as_object()?;
@@ -758,18 +758,24 @@ mod tests {
         assert_eq!(parse_queue_ws_message("pong"), Some(QueueWsEvent::Pong));
         assert_eq!(parse_queue_ws_message(r#"{"type":"pong"}"#), Some(QueueWsEvent::Pong));
         assert_eq!(
+            parse_queue_ws_message(r#"{"type":"queues","action":"added","value":{"appId":682}}"#),
+            Some(QueueWsEvent::QueueAdded)
+        );
+        assert_eq!(
             parse_queue_ws_message(r#"{"type":"queue","action":"added"}"#),
             Some(QueueWsEvent::QueueAdded)
         );
         assert_eq!(
-            parse_queue_ws_message(r#"{"type":"queue","action":"state","value":{"position":47,"eta":840}}"#),
+            parse_queue_ws_message(
+                r#"{"type":"queues","action":"state","value":{"position":47,"appId":682,"eta":840}}"#
+            ),
             Some(QueueWsEvent::QueueState {
                 position: 47,
                 eta_secs: 840,
             })
         );
         assert_eq!(
-            parse_queue_ws_message(r#"{"type":"queue","action":"state","value":{"position":"0","eta":"0"}}"#),
+            parse_queue_ws_message(r#"{"type":"queues","action":"state","value":{"position":"0","eta":"0"}}"#),
             Some(QueueWsEvent::QueueState {
                 position: 0,
                 eta_secs: 0,
@@ -777,7 +783,7 @@ mod tests {
         );
         assert_eq!(
             parse_queue_ws_message(
-                r#"{"type":"queue","action":"start","value":{"token":"tok-1234567890","appId":421}}"#
+                r#"{"type":"queues","action":"start","value":{"token":"tok-1234567890","appId":421}}"#
             ),
             Some(QueueWsEvent::QueueStart {
                 token: "tok-1234567890".into(),
@@ -785,17 +791,17 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_queue_ws_message(r#"{"type":"queue","action":"canceled"}"#),
+            parse_queue_ws_message(r#"{"type":"queues","action":"canceled"}"#),
             Some(QueueWsEvent::QueueCanceled)
         );
         assert_eq!(
-            parse_queue_ws_message(r#"{"type":"queue","action":"removed","value":{"reason":"Maintenance"}}"#),
+            parse_queue_ws_message(r#"{"type":"queues","action":"removed","value":{"reason":"Maintenance"}}"#),
             Some(QueueWsEvent::QueueRemoved {
                 reason: Some("Maintenance".into()),
             })
         );
         assert_eq!(
-            parse_queue_ws_message(r#"{"type":"queue","action":"unavailable","value":{"reason":"Region full"}}"#),
+            parse_queue_ws_message(r#"{"type":"queues","action":"unavailable","value":{"reason":"Region full"}}"#),
             Some(QueueWsEvent::QueueUnavailable {
                 reason: Some("Region full".into()),
             })

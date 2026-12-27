@@ -192,9 +192,23 @@ impl QueueWsHandle {
                         match msg {
                             Some(Ok(Message::Text(text))) => {
                                 last_rx = Instant::now();
-                                if let Some(ev) = parse_queue_ws_message(&text) {
-                                    if tx.send(QueueWsItem::Event(ev)).await.is_err() {
-                                        break;
+                                match parse_queue_ws_message(&text) {
+                                    Some(QueueWsEvent::Other) => {
+                                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                            log::info!(
+                                                "[launch] queue ws other type={:?} action={:?}",
+                                                v.get("type").and_then(|x| x.as_str()),
+                                                v.get("action").and_then(|x| x.as_str())
+                                            );
+                                        }
+                                    }
+                                    Some(ev) => {
+                                        if tx.send(QueueWsItem::Event(ev)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        log::info!("[launch] queue ws unparsed text len={}", text.len());
                                     }
                                 }
                             }
@@ -635,7 +649,7 @@ async fn connect_queue_ws_with_auth(
     force_refresh: bool,
 ) -> Result<QueueWsHandle, WsConnectError> {
     if force_refresh && !session.refresh_token.is_empty() {
-        if let Err(e) = client.refresh_session(session).await {
+        if let Err(e) = client.force_refresh_session(session).await {
             let fatal_auth = matches!(e.status, 400 | 401 | 403);
             return Err(WsConnectError {
                 message: format!("Token refresh failed: {e}"),
@@ -655,7 +669,7 @@ async fn connect_queue_ws_with_auth(
     match QueueWsHandle::connect(user_id, &session.access_token).await {
         Ok(handle) => Ok(handle),
         Err(first_err) if first_err.auth_rejected && !force_refresh && !session.refresh_token.is_empty() => {
-            if let Err(e) = client.refresh_session(session).await {
+            if let Err(e) = client.force_refresh_session(session).await {
                 let fatal_auth = matches!(e.status, 400 | 401 | 403);
                 return Err(WsConnectError {
                     message: format!("Token refresh failed after queue auth rejection: {e}"),

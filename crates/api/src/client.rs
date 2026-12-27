@@ -307,7 +307,7 @@ impl BoosteroidClient {
         match self.request_mut_once(session, method.clone(), path, body.clone()).await {
             Ok(v) => Ok(v),
             Err(e) if e.status == 401 && !session.refresh_token.is_empty() => {
-                self.refresh_session(session).await?;
+                self.force_refresh_session(session).await?;
                 self.request_mut_once(session, method, path, body).await
             }
             Err(e) => Err(e),
@@ -374,9 +374,17 @@ impl BoosteroidClient {
     }
 
     pub async fn refresh_session(&self, session: &mut AuthSession) -> ApiResult<()> {
+        self.refresh_session_inner(session, false).await
+    }
+
+    pub async fn force_refresh_session(&self, session: &mut AuthSession) -> ApiResult<()> {
+        self.refresh_session_inner(session, true).await
+    }
+
+    async fn refresh_session_inner(&self, session: &mut AuthSession, force: bool) -> ApiResult<()> {
         let lock = self.refresh_lock_for(&session.refresh_token.clone()).await;
         let _guard = lock.lock().await;
-        if !session.access_token.is_empty() && !session.is_expired() {
+        if !force && !session.access_token.is_empty() && !session.is_expired() {
             return Ok(());
         }
 
