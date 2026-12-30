@@ -1,7 +1,9 @@
 use crate::gateway::{
     connect_gateway_tcp, normalize_gateway_host, rank_gateways_by_rtt, sibling_reserve_gateway, GatewayRest,
 };
-use quasar_media::audio::{AudioOutput, MicCapture, OpusAudioDecoder, OpusAudioEncoder};
+use quasar_media::audio::{
+    AudioOutput, AudioOutputStats, MicCapture, OpusAudioDecoder, OpusAudioEncoder, PACKET_FRAMES,
+};
 use quasar_media::depacketize::{Av1Assembler, H264Assembler, HevcAssembler, RtpHeader};
 use quasar_media::vt_decoder::{FrameSlot, VtDecoder};
 use quasar_protocol::cursor::{decode_cursor_bytes, parse_cursor, CursorImage, CursorImageData};
@@ -31,7 +33,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
@@ -1092,6 +1094,10 @@ pub struct SessionInner {
     slot: Arc<FrameSlot>,
     frames_received: AtomicU64,
     audio_out: StdMutex<Option<AudioOutput>>,
+    audio_last_stats: StdMutex<AudioOutputStats>,
+    audio_reopen_in_flight: AtomicBool,
+    audio_opus_pt: AtomicU8,
+    audio_red_pt: AtomicU8,
     audio_output_device: StdMutex<Option<String>>,
     audio_input_device: StdMutex<Option<String>>,
     mic: StdMutex<Option<MicCapture>>,
@@ -1265,10 +1271,10 @@ fn parse_rfc2198_red_fast<'a>(
     red_blocks: &mut [RedBlock<'a>; 4],
     red_count: &mut usize,
     hdr_overflow: &mut Vec<(u8, u32, usize)>,
-) -> Option<&'a [u8]> {
+) -> Option<(u8, &'a [u8])> {
     let mut hdr_stack: [(u8, u32, usize); 4] = [(0, 0, 0); 4];
     let mut hdr_len = 0usize;
-    let (_primary_pt, mut pos) = parse_rfc2198_headers(payload, &mut hdr_stack, &mut hdr_len, hdr_overflow)?;
+    let (primary_pt, mut pos) = parse_rfc2198_headers(payload, &mut hdr_stack, &mut hdr_len, hdr_overflow)?;
     let hdrs: &[(u8, u32, usize)] = if hdr_overflow.is_empty() {
         &hdr_stack[..hdr_len]
     } else {
@@ -1290,7 +1296,54 @@ fn parse_rfc2198_red_fast<'a>(
         }
         pos = end;
     }
-    Some(&payload[pos..])
+    Some((primary_pt, &payload[pos..]))
+}
+
+pub fn parse_audio_answer_pts(sdp: &str) -> (u8, u8) {
+    let mut in_audio = false;
+    let mut m_pts: Vec<u8> = Vec::new();
+    let mut opus_pt = 0u8;
+    let mut red_pt = 0u8;
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line.starts_with("m=") {
+            if in_audio {
+                break;
+            }
+            if line.starts_with("m=audio") {
+                in_audio = true;
+                for tok in line.split_whitespace().skip(3) {
+                    if let Ok(pt) = tok.parse::<u8>() {
+                        m_pts.push(pt);
+                    }
+                }
+            }
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+            let mut parts = rest.splitn(2, ' ');
+            let Ok(pt) = parts.next().unwrap_or("").trim().parse::<u8>() else { continue };
+            if !m_pts.is_empty() && !m_pts.contains(&pt) {
+                continue;
+            }
+            let codec = parts
+                .next()
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if codec == "opus" && opus_pt == 0 {
+                opus_pt = pt;
+            } else if codec == "red" && red_pt == 0 {
+                red_pt = pt;
+            }
+        }
+    }
+    (opus_pt, red_pt)
 }
 
 async fn run_track_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>) {
@@ -2029,10 +2082,254 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
     ));
 }
 
-fn push_audio_frames(inner: &SessionInner, output_tried: &mut bool, samples: &[f32]) {
+const AUDIO_REORDER_WINDOW: usize = 8;
+const AUDIO_REORDER_STALL_TIMEOUT: Duration = Duration::from_millis(12);
+
+#[derive(Clone)]
+struct AudioPacketItem {
+    seq: u16,
+    timestamp: u32,
+    payload_type: u8,
+    payload: bytes::Bytes,
+}
+
+struct AudioOrderedPacket {
+    packet: AudioPacketItem,
+    seq_gap: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AudioReorderStats {
+    gaps_opened: u64,
+    gaps_healed: u64,
+    late_packets: u64,
+}
+
+struct AudioReorderQueue {
+    expected_seq: Option<u16>,
+    slots: [Option<AudioPacketItem>; AUDIO_REORDER_WINDOW],
+    buffered_count: usize,
+    gap_opened_at: Option<Instant>,
+    ready: VecDeque<AudioOrderedPacket>,
+    stats: AudioReorderStats,
+}
+
+impl AudioReorderQueue {
+    fn new() -> Self {
+        Self {
+            expected_seq: None,
+            slots: std::array::from_fn(|_| None),
+            buffered_count: 0,
+            gap_opened_at: None,
+            ready: VecDeque::with_capacity(AUDIO_REORDER_WINDOW),
+            stats: AudioReorderStats::default(),
+        }
+    }
+
+    #[inline]
+    fn stall_deadline(&self) -> Option<Instant> {
+        self.gap_opened_at.map(|opened| opened + AUDIO_REORDER_STALL_TIMEOUT)
+    }
+
+    fn pop_ready(&mut self) -> Option<AudioOrderedPacket> {
+        self.ready.pop_front()
+    }
+
+    fn push(&mut self, pkt: AudioPacketItem, now: Instant) {
+        let Some(expected) = self.expected_seq else {
+            self.expected_seq = Some(pkt.seq.wrapping_add(1));
+            self.ready.push_back(AudioOrderedPacket { packet: pkt, seq_gap: 0 });
+            return;
+        };
+
+        let diff = pkt.seq.wrapping_sub(expected) as i16;
+        if diff < 0 {
+            self.stats.late_packets += 1;
+            return;
+        }
+        if diff == 0 {
+            self.expected_seq = Some(expected.wrapping_add(1));
+            self.ready.push_back(AudioOrderedPacket { packet: pkt, seq_gap: 0 });
+            if self.buffered_count > 0 {
+                self.drain_ready();
+                self.stats.gaps_healed += 1;
+                self.gap_opened_at = if self.buffered_count > 0 { Some(now) } else { None };
+            }
+            return;
+        }
+
+        let offset = diff as usize;
+        if offset < AUDIO_REORDER_WINDOW {
+            let idx = (pkt.seq as usize) & (AUDIO_REORDER_WINDOW - 1);
+            let already = self.slots[idx].as_ref().is_some_and(|p| p.seq == pkt.seq);
+            if !already {
+                if self.slots[idx].is_none() {
+                    self.buffered_count += 1;
+                }
+                if self.gap_opened_at.is_none() {
+                    self.gap_opened_at = Some(now);
+                    self.stats.gaps_opened += 1;
+                }
+                self.slots[idx] = Some(pkt);
+            }
+            let timed_out = self
+                .gap_opened_at
+                .is_some_and(|opened| now.saturating_duration_since(opened) >= AUDIO_REORDER_STALL_TIMEOUT);
+            if timed_out || self.buffered_count >= AUDIO_REORDER_WINDOW - 1 {
+                self.force_advance(now);
+            }
+            return;
+        }
+
+        self.clear_slots();
+        self.expected_seq = Some(pkt.seq.wrapping_add(1));
+        self.ready.push_back(AudioOrderedPacket { packet: pkt, seq_gap: offset });
+    }
+
+    fn flush_stalled(&mut self, now: Instant) {
+        let Some(opened) = self.gap_opened_at else { return };
+        if now.saturating_duration_since(opened) >= AUDIO_REORDER_STALL_TIMEOUT {
+            self.force_advance(now);
+        }
+    }
+
+    fn drain_ready(&mut self) {
+        while let Some(exp) = self.expected_seq {
+            let idx = (exp as usize) & (AUDIO_REORDER_WINDOW - 1);
+            if !self.slots[idx].as_ref().is_some_and(|p| p.seq == exp) {
+                break;
+            }
+            let pkt = self.slots[idx].take().unwrap();
+            self.buffered_count = self.buffered_count.saturating_sub(1);
+            self.expected_seq = Some(exp.wrapping_add(1));
+            self.ready.push_back(AudioOrderedPacket { packet: pkt, seq_gap: 0 });
+        }
+    }
+
+    fn force_advance(&mut self, now: Instant) {
+        if self.buffered_count == 0 {
+            self.gap_opened_at = None;
+            return;
+        }
+        let Some(expected) = self.expected_seq else {
+            self.clear_slots();
+            return;
+        };
+        for offset in 1..AUDIO_REORDER_WINDOW {
+            let seq = expected.wrapping_add(offset as u16);
+            let idx = (seq as usize) & (AUDIO_REORDER_WINDOW - 1);
+            if self.slots[idx].as_ref().is_some_and(|p| p.seq == seq) {
+                let first = self.slots[idx].take().unwrap();
+                self.buffered_count = self.buffered_count.saturating_sub(1);
+                self.expected_seq = Some(seq.wrapping_add(1));
+                self.ready.push_back(AudioOrderedPacket { packet: first, seq_gap: offset });
+                self.drain_ready();
+                self.gap_opened_at = if self.buffered_count > 0 { Some(now) } else { None };
+                return;
+            }
+        }
+        self.clear_slots();
+    }
+
+    fn clear_slots(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.buffered_count = 0;
+        self.gap_opened_at = None;
+    }
+}
+
+fn compute_missing_audio_packets(
+    seq_gap: usize,
+    prev_ts: Option<u32>,
+    ts: u32,
+    last_pkt_samples: usize,
+) -> Option<usize> {
+    let Some(prev) = prev_ts else {
+        return Some(0);
+    };
+    let ts_delta = ts.wrapping_sub(prev) as i32;
+    if ts_delta <= 0 {
+        return None;
+    }
+    if seq_gap == 0 {
+        return Some(0);
+    }
+    let pkt_samples = last_pkt_samples.clamp(120, 2880) as u32;
+    let ts_missing = ((ts_delta as u32).saturating_sub(pkt_samples) / pkt_samples) as usize;
+    Some(seq_gap.min(ts_missing))
+}
+
+fn concealment_frames_to_emit(still_missing: usize, buffered_frames: usize, target_frames: usize) -> usize {
+    match still_missing {
+        0 => 0,
+        1 => 1,
+        // WHY: cap synthetic concealment to at most 1 bridge frame so bursts never inject 60-120 ms of repeating CELT PLC.
+        2 if buffered_frames <= target_frames + PACKET_FRAMES => 1,
+        _ => 0,
+    }
+}
+
+fn record_audio_stats_before_drop(inner: &SessionInner, output: &AudioOutput) {
+    *inner.audio_last_stats.lock().unwrap() = output.stats();
+}
+
+fn audio_ring_state(inner: &SessionInner) -> (usize, usize) {
+    let guard = inner.audio_out.lock().unwrap();
+    match guard.as_ref() {
+        Some(o) => (o.buffered_frames(), o.target_frames()),
+        None => (0, 256),
+    }
+}
+
+fn maybe_reopen_audio_output(inner: &Arc<SessionInner>, last_reopen: &mut Option<Instant>) {
+    let needs = inner
+        .audio_out
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|o| o.needs_reopen());
+    if !needs {
+        return;
+    }
+    if last_reopen.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return;
+    }
+    if inner.audio_reopen_in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *last_reopen = Some(Instant::now());
+    let inner2 = inner.clone();
+    tokio::task::spawn_blocking(move || {
+        if !inner2.disconnected() {
+            let dev = inner2.audio_output_device.lock().unwrap().clone();
+            match AudioOutput::start_with_device(dev.as_deref()) {
+                Ok(new_out) => {
+                    let old = inner2.audio_out.lock().unwrap().replace(new_out);
+                    if let Some(old) = old {
+                        record_audio_stats_before_drop(&inner2, &old);
+                        drop(old);
+                    }
+                    inner2.log("[audio] reopened output stream after device invalidation".into());
+                }
+                Err(e) => inner2.log(format!("[audio] output reopen failed: {e}")),
+            }
+        }
+        inner2.audio_reopen_in_flight.store(false, Ordering::Release);
+    });
+}
+
+fn push_audio_frames(
+    inner: &Arc<SessionInner>,
+    output_tried: &mut bool,
+    last_reopen: &mut Option<Instant>,
+    samples: &[f32],
+) {
     if samples.is_empty() {
         return;
     }
+    maybe_reopen_audio_output(inner, last_reopen);
     let mut out = inner.audio_out.lock().unwrap();
     if out.is_none() && !*output_tried {
         *output_tried = true;
@@ -2060,108 +2357,191 @@ async fn run_audio_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
             return;
         }
     };
-    let is_red = mime.contains("red");
+    let track_is_red = mime.contains("red");
     let mut output_tried = false;
+    let mut last_reopen: Option<Instant> = None;
     let mut scratch = vec![0f32; 5760];
     let mut red_hdr_overflow: Vec<(u8, u32, usize)> = Vec::new();
-    let mut last_seq: Option<u16> = None;
+    let mut reorder = AudioReorderQueue::new();
     let mut last_ts: Option<u32> = None;
+    let mut last_pkt_samples: usize = PACKET_FRAMES;
+    let mut consecutive_decode_errors: u32 = 0;
 
-    while let Some(event) = track.poll().await {
+    let mut pkt_count: u64 = 0;
+    let mut red_packets: u64 = 0;
+    let mut red_recovered_total: u64 = 0;
+    let mut conceal_frames: u64 = 0;
+    let mut dup_ts_dropped: u64 = 0;
+    let mut skipped_pt: u64 = 0;
+    let mut decode_errors: u64 = 0;
+
+    loop {
         if inner.disconnected() {
             break;
         }
-        let pkt = match event {
-            TrackRemoteEvent::OnRtpPacket(p) => p,
-            TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnEnding => break,
-            _ => continue,
-        };
-
-        let seq = pkt.header.sequence_number;
-        let ts = pkt.header.timestamp;
-        let mut missing_packets = 0usize;
-
-        if let Some(prev_seq) = last_seq {
-            let diff = seq.wrapping_sub(prev_seq) as i16;
-            if diff <= 0 {
-                continue;
-            }
-            if diff > 1 {
-                missing_packets = ((diff - 1) as usize).min(6);
-            }
-        }
-        last_seq = Some(seq);
-
-        let mut red_blocks = [
-            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-            RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-        ];
-        let mut red_count = 0usize;
-        let opus_payload: &[u8] = if is_red {
-            match parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, &mut red_hdr_overflow) {
-                Some(primary) if !primary.is_empty() => primary,
-                _ => continue,
+        let packet_event = if let Some(deadline) = reorder.stall_deadline() {
+            tokio::select! {
+                biased;
+                event = track.poll() => match event {
+                    Some(ev) => Some(ev),
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
             }
         } else {
-            if pkt.payload.is_empty() {
-                continue;
+            match track.poll().await {
+                Some(ev) => Some(ev),
+                None => break,
             }
-            &pkt.payload
         };
+        if inner.disconnected() {
+            break;
+        }
 
-        if missing_packets > 0 {
-            let mut recovered_by_red = 0usize;
-            if is_red && red_count > 0 {
-                if let Some(prev_ts) = last_ts {
-                    let mut candidates: Vec<&RedBlock<'_>> = red_blocks[..red_count]
-                        .iter()
-                        .filter(|b| !b.data.is_empty() && ts.wrapping_sub(b.ts_offset).wrapping_sub(prev_ts) as i32 > 0)
-                        .collect();
-                    candidates.sort_by_key(|b| std::cmp::Reverse(b.ts_offset));
-                    for blk in candidates.into_iter().take(missing_packets) {
-                        if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
-                            let frames = spc.min(scratch.len() / 2);
-                            push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
-                            recovered_by_red += 1;
+        let now = Instant::now();
+        match packet_event {
+            Some(TrackRemoteEvent::OnRtpPacket(p)) => {
+                pkt_count += 1;
+                reorder.push(
+                    AudioPacketItem {
+                        seq: p.header.sequence_number,
+                        timestamp: p.header.timestamp,
+                        payload_type: p.header.payload_type,
+                        payload: p.payload,
+                    },
+                    now,
+                );
+            }
+            Some(TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnEnding) => break,
+            Some(_) => continue,
+            None => reorder.flush_stalled(now),
+        }
+
+        let opus_pt = inner.audio_opus_pt.load(Ordering::Acquire);
+        let red_pt = inner.audio_red_pt.load(Ordering::Acquire);
+
+        while let Some(ordered) = reorder.pop_ready() {
+            let pkt = ordered.packet;
+            let ts = pkt.timestamp;
+            let pt = pkt.payload_type;
+            let pkt_is_red = if red_pt != 0 { pt == red_pt } else { track_is_red };
+
+            let mut red_blocks = [
+                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
+            ];
+            let mut red_count = 0usize;
+            let opus_payload: &[u8] = if pkt_is_red {
+                red_packets += 1;
+                match parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, &mut red_hdr_overflow) {
+                    Some((primary_pt, primary))
+                        if !primary.is_empty() && (opus_pt == 0 || primary_pt == opus_pt) =>
+                    {
+                        primary
+                    }
+                    _ => {
+                        skipped_pt += 1;
+                        continue;
+                    }
+                }
+            } else if opus_pt != 0 && pt != opus_pt {
+                skipped_pt += 1;
+                continue;
+            } else {
+                if pkt.payload.is_empty() {
+                    continue;
+                }
+                &pkt.payload
+            };
+
+            let Some(missing_packets) = compute_missing_audio_packets(ordered.seq_gap, last_ts, ts, last_pkt_samples)
+            else {
+                dup_ts_dropped += 1;
+                continue;
+            };
+
+            if missing_packets > 0 {
+                let mut recovered_by_red = 0usize;
+                if pkt_is_red && red_count > 0 {
+                    if let Some(prev_ts) = last_ts {
+                        let mut candidates: Vec<&RedBlock<'_>> = red_blocks[..red_count]
+                            .iter()
+                            .filter(|b| {
+                                !b.data.is_empty()
+                                    && (opus_pt == 0 || b.payload_type == opus_pt)
+                                    && b.ts_offset > 0
+                                    && ts.wrapping_sub(b.ts_offset).wrapping_sub(prev_ts) as i32 > 0
+                            })
+                            .collect();
+                        candidates.sort_by_key(|b| std::cmp::Reverse(b.ts_offset));
+                        for blk in candidates.into_iter().take(missing_packets.min(3)) {
+                            if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
+                                let frames = spc.min(scratch.len() / 2);
+                                push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                                recovered_by_red += 1;
+                                red_recovered_total += 1;
+                            }
                         }
                     }
                 }
-            }
 
-            let still_missing = missing_packets.saturating_sub(recovered_by_red);
-            if still_missing > 0 {
-                for _ in 0..still_missing.saturating_sub(1) {
-                    if let Ok(spc) = decoder.decode_with_plc(&mut scratch) {
+                let still_missing = missing_packets.saturating_sub(recovered_by_red);
+                let (buf_frames, target_frames) = audio_ring_state(&inner);
+                let conceal = concealment_frames_to_emit(still_missing, buf_frames, target_frames);
+                if conceal > 0 {
+                    let recovered = decoder
+                        .decode_fec(opus_payload, &mut scratch)
+                        .or_else(|_| decoder.decode_with_plc(&mut scratch));
+                    if let Ok(spc) = recovered {
                         let frames = spc.min(scratch.len() / 2);
-                        push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
+                        push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                        conceal_frames += 1;
                     }
                 }
-                let recovered = decoder
-                    .decode_fec(opus_payload, &mut scratch)
-                    .or_else(|_| decoder.decode_with_plc(&mut scratch));
-                if let Ok(spc) = recovered {
-                    let frames = spc.min(scratch.len() / 2);
-                    push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
-                }
             }
-        }
-        last_ts = Some(ts);
+            last_ts = Some(ts);
 
-        match decoder.decode(opus_payload, &mut scratch) {
-            Ok(samples_per_channel) => {
-                let frames = samples_per_channel.min(scratch.len() / 2);
-                push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
-            }
-            Err(_) => {
-                if let Ok(spc) = decoder.decode_with_plc(&mut scratch) {
-                    let frames = spc.min(scratch.len() / 2);
-                    push_audio_frames(&inner, &mut output_tried, &scratch[..frames * 2]);
+            match decoder.decode(opus_payload, &mut scratch) {
+                Ok(samples_per_channel) => {
+                    consecutive_decode_errors = 0;
+                    last_pkt_samples = samples_per_channel.clamp(120, 2880);
+                    let frames = samples_per_channel.min(scratch.len() / 2);
+                    push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                }
+                Err(_) => {
+                    decode_errors += 1;
+                    if consecutive_decode_errors < 2 {
+                        if let Ok(spc) = decoder.decode_with_plc(&mut scratch) {
+                            let frames = spc.min(scratch.len() / 2);
+                            push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                            conceal_frames += 1;
+                        }
+                    }
+                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
                 }
             }
         }
     }
+
+    let out_stats = inner
+        .audio_out
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|o| o.stats())
+        .unwrap_or_else(|| *inner.audio_last_stats.lock().unwrap());
+    inner.log(format!(
+        "[audio-loop] ended after {pkt_count} packets: red_pkts={red_packets} red_rec={red_recovered_total} conceal={conceal_frames} gaps={} healed={} late={} dup_ts={dup_ts_dropped} skipped_pt={skipped_pt} dec_err={decode_errors} underruns={} xruns={} trims={} target_frames={}",
+        reorder.stats.gaps_opened,
+        reorder.stats.gaps_healed,
+        reorder.stats.late_packets,
+        out_stats.underruns,
+        out_stats.xruns,
+        out_stats.overflow_trims,
+        out_stats.target_frames,
+    ));
 }
 
 fn stop_mic_capture(inner: &SessionInner) {
@@ -2313,6 +2693,20 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
         RtpCodecKind::Video,
     );
     media_engine.register_default_codecs().map_err(|e| format!("codecs: {e}"))?;
+    // WHY: register RFC 2198 RED after default Opus so outbound mic keeps Opus primary while inbound audio can negotiate lossless RED recovery.
+    let _ = media_engine.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: "audio/red".to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "111/111".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 63,
+        },
+        RtpCodecKind::Audio,
+    );
 
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .map_err(|e| format!("interceptors: {e}"))?;
@@ -2501,6 +2895,12 @@ async fn start_webrtc(inner: Arc<SessionInner>) -> Result<(), String> {
         .rest
         .call(&inner.peer_id, &session_id, &json!({"type": "offer", "sdp": munged}))
         .await?;
+    let (opus_pt, red_pt) = parse_audio_answer_pts(&answer_sdp);
+    if opus_pt != 0 {
+        inner.audio_opus_pt.store(opus_pt, Ordering::Release);
+    }
+    inner.audio_red_pt.store(red_pt, Ordering::Release);
+    inner.log(format!("[audio] negotiated opus_pt={opus_pt} red_pt={red_pt}"));
     let answer = RTCSessionDescription::answer(answer_sdp).map_err(|e| format!("answer build: {e}"))?;
     pc.set_remote_description(answer).await.map_err(|e| format!("set remote: {e}"))?;
     inner.log("[webrtc] answer applied, streaming setup complete".into());
@@ -2974,7 +3374,10 @@ impl StreamHandle {
                         let mut guard = inner.audio_out.lock().unwrap();
                         guard.replace(new_out)
                     };
-                    drop(old);
+                    if let Some(old) = old {
+                        record_audio_stats_before_drop(&inner, &old);
+                        drop(old);
+                    }
                     inner.log(format!("[audio] switched output device -> {:?}", normalized));
                 }
                 Err(e) => inner.log(format!("[audio] output switch failed: {e}")),
@@ -3013,7 +3416,10 @@ impl StreamHandle {
         self.input.close_ws();
         stop_mic_capture(&self.inner);
         let old_out = self.inner.audio_out.lock().unwrap().take();
-        drop(old_out);
+        if let Some(old) = old_out {
+            record_audio_stats_before_drop(&self.inner, &old);
+            drop(old);
+        }
         let pc_opt = self.inner.pc.lock().unwrap().clone();
         if let Some(pc) = pc_opt {
             let _ = pc.close().await;
@@ -3029,7 +3435,10 @@ impl StreamHandle {
         self.input.close_ws();
         stop_mic_capture(&self.inner);
         let old_out = self.inner.audio_out.lock().unwrap().take();
-        drop(old_out);
+        if let Some(old) = old_out {
+            record_audio_stats_before_drop(&self.inner, &old);
+            drop(old);
+        }
         self.inner
             .rest
             .hangup(&self.inner.peer_id, &self.inner.config.session_id)
@@ -3233,6 +3642,10 @@ pub async fn connect_stream(config: StreamConfig, log: LogFn) -> Result<StreamHa
         slot: FrameSlot::new(),
         frames_received: AtomicU64::new(0),
         audio_out: StdMutex::new(None),
+        audio_last_stats: StdMutex::new(AudioOutputStats::default()),
+        audio_reopen_in_flight: AtomicBool::new(false),
+        audio_opus_pt: AtomicU8::new(111),
+        audio_red_pt: AtomicU8::new(0),
         audio_output_device: StdMutex::new(config.audio_output_device.clone()),
         audio_input_device: StdMutex::new(config.audio_input_device.clone()),
         mic: StdMutex::new(None),
@@ -4468,5 +4881,79 @@ mod tests {
         assert_eq!(parse_motion_interval_ms("4"), Some(Duration::from_millis(4)));
         assert_eq!(parse_motion_interval_ms(" 250 "), Some(Duration::from_millis(50)));
         assert_eq!(parse_motion_interval_ms("invalid"), None);
+    }
+
+    #[test]
+    fn audio_reorder_queue_delivers_in_order_heals_reorder_wraps_and_times_out() {
+        let mut q = AudioReorderQueue::new();
+        let t0 = Instant::now();
+        let mk = |seq: u16, ts: u32| AudioPacketItem {
+            seq,
+            timestamp: ts,
+            payload_type: 111,
+            payload: bytes::Bytes::from_static(b"opus"),
+        };
+
+        q.push(mk(100, 960), t0);
+        let p0 = q.pop_ready().expect("in-order immediate");
+        assert_eq!((p0.packet.seq, p0.seq_gap), (100, 0));
+        assert!(q.stall_deadline().is_none());
+
+        q.push(mk(102, 2880), t0 + Duration::from_millis(1));
+        assert!(q.pop_ready().is_none());
+        assert!(q.stall_deadline().is_some());
+
+        q.push(mk(101, 1920), t0 + Duration::from_millis(4));
+        let p1 = q.pop_ready().expect("healed 101");
+        let p2 = q.pop_ready().expect("drained 102");
+        assert_eq!((p1.packet.seq, p1.seq_gap), (101, 0));
+        assert_eq!((p2.packet.seq, p2.seq_gap), (102, 0));
+        assert_eq!(q.stats.gaps_opened, 1);
+        assert_eq!(q.stats.gaps_healed, 1);
+        assert!(q.stall_deadline().is_none());
+
+        q.push(mk(100, 960), t0 + Duration::from_millis(5));
+        assert!(q.pop_ready().is_none());
+        assert_eq!(q.stats.late_packets, 1);
+
+        q.push(mk(104, 4800), t0 + Duration::from_millis(10));
+        assert!(q.pop_ready().is_none());
+        q.flush_stalled(t0 + Duration::from_millis(23));
+        let p4 = q.pop_ready().expect("flushed after 12 ms stall");
+        assert_eq!((p4.packet.seq, p4.seq_gap), (104, 1));
+
+        let mut wrap = AudioReorderQueue::new();
+        wrap.push(mk(u16::MAX, 960), t0);
+        assert_eq!(wrap.pop_ready().unwrap().packet.seq, u16::MAX);
+        wrap.push(mk(1, 2880), t0 + Duration::from_millis(1));
+        wrap.push(mk(0, 1920), t0 + Duration::from_millis(3));
+        assert_eq!((wrap.pop_ready().unwrap().packet.seq, wrap.pop_ready().unwrap().packet.seq), (0, 1));
+    }
+
+    #[test]
+    fn missing_audio_packets_validates_timestamp_and_bounds_concealment() {
+        assert_eq!(compute_missing_audio_packets(0, None, 960, 960), Some(0));
+        assert_eq!(compute_missing_audio_packets(0, Some(960), 1920, 960), Some(0));
+        assert_eq!(compute_missing_audio_packets(0, Some(1920), 1920, 960), None);
+        assert_eq!(compute_missing_audio_packets(1, Some(1920), 3840, 960), Some(1));
+        assert_eq!(compute_missing_audio_packets(2, Some(1920), 4800, 960), Some(2));
+        assert_eq!(compute_missing_audio_packets(5, Some(1920), 2880, 960), Some(0));
+        assert_eq!(compute_missing_audio_packets(0, Some(1920), 49920, 960), Some(0));
+
+        assert_eq!(concealment_frames_to_emit(0, 256, 256), 0);
+        assert_eq!(concealment_frames_to_emit(1, 256, 256), 1);
+        assert_eq!(concealment_frames_to_emit(2, 256, 256), 1);
+        assert_eq!(concealment_frames_to_emit(2, 2000, 256), 0);
+        assert_eq!(concealment_frames_to_emit(3, 0, 256), 0);
+        assert_eq!(concealment_frames_to_emit(6, 0, 256), 0);
+    }
+
+    #[test]
+    fn parse_audio_answer_pts_handles_red_and_opus_only_answers() {
+        let with_red = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\nm=audio 9 UDP/TLS/RTP/SAVPF 63 111\r\na=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\na=rtpmap:111 opus/48000/2\r\n";
+        assert_eq!(parse_audio_answer_pts(with_red), (111, 63));
+
+        let opus_only = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\n";
+        assert_eq!(parse_audio_answer_pts(opus_only), (111, 0));
     }
 }

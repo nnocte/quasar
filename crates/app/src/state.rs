@@ -3009,6 +3009,77 @@ pub fn spawn_worker(
     });
 }
 
+fn session_log_path() -> std::path::PathBuf {
+    quasar_home_dir()
+        .join(".local")
+        .join("share")
+        .join("quasar")
+        .join("last-session.log")
+}
+
+const MAX_SESSION_LOG_BYTES: usize = 64 * 1024;
+
+fn make_session_logger(path: std::path::PathBuf) -> quasar_stream::session::LogFn {
+    let started = Instant::now();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
+    tokio::spawn(async move {
+        let mut initialized = false;
+        let mut written: usize = 0;
+        while let Some(first) = rx.recv().await {
+            let mut batch = String::with_capacity(first.len() + 1);
+            batch.push_str(&first);
+            batch.push('\n');
+            while let Ok(more) = rx.try_recv() {
+                if written + batch.len() + more.len() + 1 > MAX_SESSION_LOG_BYTES {
+                    break;
+                }
+                batch.push_str(&more);
+                batch.push('\n');
+            }
+            if written >= MAX_SESSION_LOG_BYTES {
+                continue;
+            }
+            let remaining = MAX_SESSION_LOG_BYTES.saturating_sub(written);
+            if batch.len() > remaining {
+                let mut cut = remaining;
+                while cut > 0 && !batch.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                batch.truncate(cut);
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let path_clone = path.clone();
+            let truncate = !initialized;
+            initialized = true;
+            written += batch.len();
+            let _ = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                if let Some(parent) = path_clone.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).write(true);
+                if truncate {
+                    opts.truncate(true);
+                } else {
+                    opts.append(true);
+                }
+                if let Ok(mut f) = opts.open(&path_clone) {
+                    let _ = f.write_all(batch.as_bytes());
+                }
+            })
+            .await;
+        }
+    });
+    Arc::new(move |msg: String| {
+        log::info!("{msg}");
+        let secs = started.elapsed().as_secs_f64();
+        let _ = tx.try_send(format!("[+{secs:.1}s] {msg}"));
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_launched_session(
     result: Result<LaunchResult, ApiError>,
@@ -3058,9 +3129,7 @@ async fn connect_launched_session(
                 audio_input_device: sf.audio_input_device.clone(),
                 microphone_muted: sf.microphone_muted,
             };
-            let log_fn: quasar_stream::session::LogFn = Arc::new(|msg| {
-                log::info!("{msg}");
-            });
+            let log_fn = make_session_logger(session_log_path());
 
             let connect_res = tokio::select! {
                 res = quasar_stream::session::connect_stream(cfg, log_fn) => Some(res),
@@ -3921,6 +3990,32 @@ mod tests {
         assert!(!loaded.hud_metrics.dropped);
         assert_eq!(loaded.hud_metrics, loaded_bak.hud_metrics);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_logger_persists_lines_off_hot_path_and_truncates_per_session() {
+        let dir = std::env::temp_dir().join(format!("quasar-session-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("last-session.log");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let log1 = make_session_logger(path.clone());
+            log1("[stream] old-session-line".to_string());
+            drop(log1);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let log2 = make_session_logger(path.clone());
+            log2("[audio] negotiated opus_pt=111 red_pt=63".to_string());
+            log2("[audio-loop] ended after 500 packets".to_string());
+            drop(log2);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        let txt = std::fs::read_to_string(&path).expect("last-session.log written");
+        assert!(!txt.contains("old-session-line"), "new session should truncate prior log");
+        assert!(txt.contains("[audio] negotiated opus_pt=111 red_pt=63"));
+        assert!(txt.contains("[audio-loop] ended after 500 packets"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
