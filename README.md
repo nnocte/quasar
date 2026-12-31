@@ -42,16 +42,17 @@
 
 ## Why Quasar?
 
-Quasar is a native macOS client for Boosteroid built to make cloud gaming feel as close to local play as possible. Written in Rust and powered directly by Apple's native video and graphics frameworks, it strips away every unnecessary layer between the game server and your screen.  
-Most cloud-gaming clients, including Electron wrappers and the official cross-platform app, route your stream through heavy browser engines or multi-stage rendering pipelines that add hidden delay, frame pacing hiccups, and extra CPU load. Quasar takes a direct path: incoming video is hardware-decoded and pushed straight to your Mac's display via Metal the moment it arrives, while your mouse, keyboard, and controller inputs are sent at up to 1000 Hz with zero queueing delay. Paired with tuned networking and stutter-free audio, the result is sharper responsiveness, lower perceived lag, and a noticeably lighter footprint on your Mac.
+Quasar is a native macOS client for Boosteroid built to make cloud gaming feel as close to local play as possible. Written in Rust directly on top of Apple's VideoToolbox, Metal, and CoreAudio frameworks, it removes the browser engines, cross-platform toolkits, and extra frame queues that add hidden lag and heat in other clients.
 
-| Layer                     | Browser / Electron App | Official Client (Qt 6 + FFmpeg)     | **Quasar**                                               |
-| :------------------------ | :--------------------- | :---------------------------------- | :------------------------------------------------------- |
-| **Video Decode**          | Browser media pipeline | Software / generic FFmpeg bridge    | **Hardware VideoToolbox (`IOSurface` NV12/P010)**        |
-| **Frame Presentation**    | Browser compositor     | `CVDisplayLink`-quantized swapchain | **Direct-to-Display `CAMetalLayer` (VSync off default)** |
-| **Input Transport**       | DOM event loop         | Cross-platform abstraction          | **1000 Hz zero-alloc SCTP + `TCP_NODELAY` control**      |
-| **Audio Output**          | Web Audio stack        | Buffered toolkit backend            | **Wait-free CoreAudio `IOProc` (~2.7 ms / 128 frames)**  |
-| **In-Stream UI Overhead** | Full Chromium process  | Active toolkit scene graph          | **Suspended `egui`/`wgpu` + in-pass Metal HUD**          |
+Incoming video is hardware-decoded straight to the GPU and presented the instant it's ready, while your mouse, keyboard, and controller inputs take a dedicated low-latency path. Paired with tuned networking and stutter-free audio, the result is sharper responsiveness and a noticeably lighter footprint on your Mac.
+
+| Layer                     | Browser / Electron App | Official Client (Qt 6 + FFmpeg)  | **Quasar**                                             |
+| :------------------------ | :--------------------- | :------------------------------- | :----------------------------------------------------- |
+| **Video Decode**          | Browser media pipeline | FFmpeg bridge → VideoToolbox     | **Direct VideoToolbox (`IOSurface`, zero-copy)**       |
+| **Frame Presentation**    | Browser compositor     | Qt scene graph + `CVDisplayLink` | **Direct-to-Display Metal (VSync off, or `CADisplayLink`)** |
+| **Input Transport**       | DOM event loop         | Cross-platform abstraction       | **Dual-lane WebRTC SCTP + `TCP_NODELAY` WebSocket**    |
+| **Audio Output**          | Web Audio stack        | Buffered toolkit backend         | **Wait-free CoreAudio (~2.7 ms) + instant RED recovery** |
+| **In-Stream UI Overhead** | Full Chromium process  | Active toolkit scene graph       | **Suspended UI + single-pass Metal HUD**               |
 
 ---
 
@@ -63,24 +64,24 @@ Most cloud-gaming clients, including Electron wrappers and the official cross-pl
     <td align="center" width="50%">
       <img src="assets/screenshot-1.png" alt="Quasar Game Library" width="100%" />
       <br />
-      <sub><b>Browse, search, and filter your entire game library with ease</b></sub>
+      <sub><b>Browse, search, and filter your game library</b></sub>
     </td>
     <td align="center" width="50%">
       <img src="assets/screenshot-2.png" alt="Native AppKit In-Game Session Overlay" width="100%" />
       <br />
-      <sub><b>In-game menu for adjusting your session on the fly</b></sub>
+      <sub><b>Native in-game overlay for live stream and audio controls</b></sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="assets/screenshot-3.png" alt="Quasar Stream and Input Settings" width="100%" />
       <br />
-      <sub><b>Plenty of settings to customize and tweak your stream</b></sub>
+      <sub><b>Stream, display, color grading, audio, and input settings</b></sub>
     </td>
     <td align="center" width="50%">
       <img src="assets/screenshot-4.png" alt="Regional Server Ping and Jitter Telemetry" width="100%" />
       <br />
-      <sub><b>Detailed server telemetry across regions to pick the best connection</b></sub>
+      <sub><b>Live ping and jitter telemetry across Boosteroid regions</b></sub>
     </td>
   </tr>
 </table>
@@ -91,95 +92,89 @@ Most cloud-gaming clients, including Electron wrappers and the official cross-pl
 ## Key Highlights
 
 ### Zero-Copy Video & Direct-to-Display Metal
-Automatically picks the best hardware-supported codec on your Mac (**AV1 → HEVC → H.264**), with **60 / 120 FPS** and both **16:9** and native Mac **16:10** presets up to **3840×2400**. Frames appear the instant they finish decoding, with no frame backlog and zero extra subviews over the video surface.
+Automatically picks the best hardware-accelerated codec on your Mac (**AV1, HEVC, or H.264**) at **60 or 120 FPS** across **16:9** and native Mac **16:10** displays up to **4K**. Includes real-time color grading, an optional tear-free **VSync** mode, and a minimal on-screen performance HUD.
 
 <details>
 <summary><b>Technical details</b></summary>
 
-- **0 ms in-order 64-slot RTP reorder queue** (no video jitter buffer) → **single-buffer depacketizers**
-- Real-time hardware **VideoToolbox** decoding directly into `IOSurface` (`NV12` / `P010`)
-- Latest-frame-only `FrameSlot` handoff to **single-pass Metal** (`CAMetalLayer` Direct-to-Display, VSync off by default)
-- Prebaked **glyph-atlas performance/network HUD** rendered inside the exact same GPU shader pass
+- Zero-jitter-buffer RTP reorder queue and single-buffer H.264 / HEVC / AV1 depacketizers
+- Hardware **VideoToolbox** decoding directly into GPU `IOSurface` memory (`NV12` / `P010`)
+- Latest-frame-only handoff to a dedicated **Metal** presenter (`CAMetalLayer` Direct-to-Display with VSync off by default, or `CADisplayLink` VSync with automatic phase recovery)
+- In-pass glyph-atlas **Metal HUD** rendered inside the same GPU pass with customizable metrics
 
 </details>
 
-### 1000 Hz Zero-Stall Input & Native Controls
-Mouse, keyboard, and controller actions are captured and transmitted immediately without queueing behind older packets. Supports true hardware mouse lock for unclipped 360° camera movement, 5-button mice, full Mac-to-Windows key mapping, cached custom in-game cursors, and **1 kHz gamepad polling with rumble**.
+### Responsive Input & Native Controls
+Clicks, keys, and controller actions are sent immediately with no artificial pacing delay, while fast mouse movement stays crisp without flooding your connection. Supports true hardware mouse lock for 360° aiming, 5-button mice, full Mac-to-Windows key mapping, custom in-game cursors, and **1 kHz gamepad polling with rumble**.
 
 <details>
 <summary><b>Technical details</b></summary>
 
-- Stack-typed, **zero-allocation** input serialization (`FastDeviceOp`)
-- Sent over an **unordered, 0-retransmit WebRTC SCTP data channel** paired with a `TCP_NODELAY` control WebSocket
-- **GZIP/Zlib cursor caching** for custom `.cur`/`.ico`/PNG in-game cursors
-- `NSActivity` user-interactive priority to prevent macOS App Nap throttling during gameplay
+- Zero-allocation input serialization (`FastDeviceOp`)
+- **Dual-lane transport**: discrete clicks, keys, and buttons fire immediately over both the `TCP_NODELAY` WebSocket and WebRTC SCTP, while continuous mouse and stick motion coalesces over unordered 0-retransmit SCTP
+- Prevents macOS mouse-rate throttling and App Nap during active gameplay
+- Off-thread decoding and caching for custom in-game cursors
 
 </details>
 
 ### Lowest-Ping Routing, Wi-Fi QoS & AWDL Spike Suppression
-Measure live ping and jitter across all Boosteroid data centers, lock out distant regions so you never get rerouted **+30–80 ms** away, and connect straight to the gateway co-located with your game VM (with automatic rack-sibling failover). Includes an optional background helper that suppresses macOS `awdl0` (AirDrop/Continuity) radio scans while you play and restores them automatically on exit.
+Measure live ping and jitter across Boosteroid data centers, pin your preferred servers, and lock out distant regions so you aren't silently routed **+30–80 ms** farther away. Connects straight to the gateway co-located with your game VM, and includes an optional helper that pauses macOS AirDrop/Continuity Wi-Fi scans (`awdl0`) while you play and restores them on exit.
 
 <details>
 <summary><b>Technical details</b></summary>
 
-- **IPv4-first** connections with **8 MB UDP receive / 2 MB send buffers**
-- **DSCP EF** + macOS Wi-Fi WMM `AC_VO` voice-queue priority on a `UserInteractive` WebRTC thread
-- **5 ms NACK + 25 ms TWCC** packet-loss recovery
-- Zero-polling **`SMAppService` LaunchDaemon** (`PF_ROUTE`) consuming **0% CPU**
+- IPv4-first connections, enlarged UDP socket buffers, and co-located VM gateway pinning with sibling failover
+- **DSCP EF** and macOS Wi-Fi WMM voice-queue priority (`AC_VO`) on a real-time WebRTC thread
+- Fast NACK + TWCC packet-loss recovery
+- Optional zero-polling background daemon (`SMAppService`) using `PF_ROUTE` at **0% CPU**
 
 </details>
 
-### Wait-Free CoreAudio & Live Mic Switching
-Delivers crisp stereo sound without sluggish packet batching or audio crackles during brief Wi-Fi dips, and lets you hot-swap headphones, toggle your mic, or mute mid-game without interrupting the stream.
+### Low-Latency Audio & Live Mic Switching
+Clean stereo sound tuned for minimal buffering without crackles during brief Wi-Fi dips, plus mid-game headphone switching, microphone toggles, and mute without interrupting your stream.
 
 <details>
 <summary><b>Technical details</b></summary>
 
-- **20 ms ptime Opus** with 3-tier loss recovery: **RFC 2198 `audio/red` redundant blocks → Opus in-band FEC → PLC**
-- Wait-free **SPSC ring buffer** inside the real-time CoreAudio `IOProc` (**~2.7 ms / 128-frame buffer**, anti-click ramp, **±250 ppm** clock-drift lock)
-- Persistent **`Sendrecv` transceiver** so mic toggles and device swaps require **zero WebRTC renegotiation**
+- **20 ms Opus** with lossless **RFC 2198 `audio/red`** recovery (bypasses reorder waits immediately whenever redundant blocks cover a lost packet, falling back to Opus FEC / PLC)
+- Wait-free SPSC ring buffer inside CoreAudio's real-time `IOProc` (~2.7 ms / 128-frame buffer with adaptive drift sync)
+- Persistent audio transceiver so mic toggles and device swaps require zero WebRTC renegotiation
 
 </details>
 
-### Zero-Overhead Native UI & Mid-Game Session Overlay
-Sign in via **QR code or browser** (Google, Steam, Apple, or email) with atomic `0600` session storage and **Warm Disconnect** to detach and resume active sessions later. Once a stream starts, Quasar suspends its `egui`/`wgpu` library UI completely so CPU, GPU, and thermals stay ultra-light.
+### Lightweight UI & In-Game Overlay
+Sign in via QR code or browser, browse and filter your library, track live server queues when busy, and use **Warm Disconnect** to detach and resume an active session later. Once a game starts, Quasar suspends its library UI completely so CPU, GPU, and thermals stay light—and built-in updates keep the app current from GitHub Releases.
 
-Press <kbd>Ctrl</kbd> + <kbd>Esc</kbd> anytime for a native **AppKit** overlay featuring:
-- Live bitrate presets (**Auto**, **Data Saver**, **Balanced**, **Ultra**)
-- Toggleable in-pass **Metal HUD** (<kbd>Cmd</kbd> + <kbd>F3</kbd>)
-- **Idle Protection** (<kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd>)
-- Live audio & microphone controls and custom keybinds
-- Built-in **GitHub Releases** self-updater
+Press <kbd>Ctrl</kbd> + <kbd>Esc</kbd> anytime for a native macOS overlay to adjust bitrate on the fly, toggle or customize the HUD, switch audio and mic devices, enable Idle Protection, remap shortcuts, or disconnect.
 
 ---
 
 ## Installation
 
-1. Download the latest **`Quasar.zip`** from [GitHub Releases](https://github.com/nnocte/quasar/releases).
-2. Unzip the archive and drag **`Quasar.app`** into your **`/Applications`** folder.
+1. Download the latest **`Quasar-*.zip`** from [GitHub Releases](https://github.com/nnocte/quasar/releases).
+2. Unzip the archive and drag **`Quasar.app`** into **`/Applications`**.
 3. **One-time first launch (clear macOS quarantine):** Open **Terminal** and run:
    ```bash
    xattr -cr /Applications/Quasar.app
    ```
-4. Launch **Quasar** from `/Applications` or Spotlight as usual.
+4. Launch **Quasar** from `/Applications` or Spotlight.
 
 > [!NOTE]
 > **Why does macOS say Quasar is "damaged" or "cannot be verified"?**
-> Quasar is an independent open-source app signed with a local ad-hoc signature rather than a paid Apple Developer ID certificate and Apple notarization. When you download an unnotarized `.zip` in a browser, macOS automatically attaches a `com.apple.quarantine` flag that triggers a Gatekeeper block on first launch:
-> - **macOS 15 (Sequoia)+:** Shows *"Quasar.app is damaged and can't be opened"* (a misleading macOS prompt for quarantined ad-hoc apps) or *"Apple could not verify 'Quasar.app' is free of malware."*
+> Quasar is an independent open-source app signed with a local ad-hoc signature rather than a paid Apple Developer ID certificate and notarization. Browsers attach a `com.apple.quarantine` flag to downloaded `.zip` files, which causes Gatekeeper to block first launch:
+> - **macOS 15 (Sequoia)+:** Shows *"Quasar.app is damaged and can't be opened"* or *"Apple could not verify 'Quasar.app' is free of malware."*
 > - **macOS 13–14:** Shows *"Quasar cannot be opened because the developer cannot be verified."*
 >
-> Running `xattr -cr /Applications/Quasar.app` simply removes the browser download flag—the app is not actually damaged, and you only need to do this once per install.
+> Running `xattr -cr /Applications/Quasar.app` simply removes the browser download flag—the app isn't damaged, and you only need to do this once per install.
 
 <details>
 <summary><b>Alternative without Terminal (if macOS says "not verified")</b></summary>
 
-If macOS shows *"cannot be verified"* instead of *"damaged"*:
-1. Double-click **`Quasar.app`** once and dismiss the warning.
+1. Double-click **`Quasar.app`** once and dismiss the prompt.
 2. Open **System Settings → Privacy & Security**.
-3. Scroll down to the **Security** section and click **Open Anyway** next to Quasar.
+3. Scroll down to **Security** and click **Open Anyway** next to Quasar.
 
-*(macOS 15 removed the old Right-Click → Open shortcut and frequently shows the "damaged" prompt for ad-hoc signed apps, so the `xattr -cr` command above is the most reliable method.)*
+*(macOS 15 frequently shows the "damaged" prompt for ad-hoc signed apps, so `xattr -cr` above is the most reliable method.)*
 
 </details>
 
@@ -190,45 +185,46 @@ If macOS shows *"cannot be verified"* instead of *"damaged"*:
 ```mermaid
 flowchart LR
     subgraph Net["Network & QoS (IPv4-first · DSCP EF · WMM AC_VO)"]
-        UDP["Tuned UDP Sockets<br/>8 MB Rx / 2 MB Tx"]
+        UDP["Tuned UDP Sockets"]
         SCTP["WebRTC SCTP<br/>Unordered · 0-Retransmit"]
         WS["Control WebSocket<br/>TCP_NODELAY"]
     end
 
     subgraph Video["Zero-Copy Video Path"]
-        RTP["64-Slot RTP Reorder<br/>0 ms · No Jitter Buffer"]
-        DEP["Single-Buffer Depacketizer<br/>AV1 / HEVC / H.264"]
+        RTP["RTP Reorder<br/>No Jitter Buffer"]
+        DEP["Depacketizer<br/>AV1 / HEVC / H.264"]
         VT["VideoToolbox HW Decode<br/>IOSurface NV12 / P010"]
-        SLOT["FrameSlot<br/>Latest-Frame-Only"]
-        MTL["Single-Pass Metal + HUD<br/>CAMetalLayer Direct-to-Display"]
+        SLOT["Latest-Frame Slot"]
+        MTL["Single-Pass Metal + HUD<br/>Direct-to-Display"]
     end
 
     subgraph Audio["Wait-Free Audio Path"]
+        ARED["Audio Reorder<br/>Instant RED Bypass"]
         OPUS["Opus 20 ms<br/>RED → FEC → PLC"]
-        RING["LockFree SPSC Ring<br/>±250 ppm Drift Lock"]
+        RING["Wait-Free SPSC Ring"]
         CA["CoreAudio IOProc<br/>~2.7 ms / 128 Frames"]
     end
 
-    subgraph Input["1 kHz Native Input"]
-        HID["Mouse Lock · Mac→Win VK<br/>1 kHz Gamepad + Rumble"]
+    subgraph Input["Native Input"]
+        HID["Mouse Lock · Mac→Win Keys<br/>1 kHz Gamepad + Rumble"]
     end
 
     UDP --> RTP --> DEP --> VT --> SLOT --> MTL
-    UDP --> OPUS --> RING --> CA
-    HID --> SCTP
-    HID --> WS
+    UDP --> ARED --> OPUS --> RING --> CA
+    HID -->|"Motion + Discrete"| SCTP
+    HID -->|"Discrete"| WS
 ```
 
 ---
 
 ## Default Shortcuts During Stream
 
-All four shortcuts are customizable in **Settings → Keybinds** and inside the in-game **Session Overlay**:
+All shortcuts can be customized in **Settings → Keybinds** or inside the in-game overlay:
 
 | Default Shortcut (macOS) | Action |
 | :--- | :--- |
 | <kbd>Ctrl</kbd> + <kbd>Esc</kbd> | Open / close native Session Overlay (releases cursor grab) |
-| <kbd>Cmd</kbd> + <kbd>F3</kbd> | Toggle in-pass Metal performance/network HUD |
+| <kbd>Cmd</kbd> + <kbd>F3</kbd> | Toggle in-pass Metal performance HUD |
 | <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | Mute / unmute microphone |
 | <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd> | Toggle Idle Protection |
 
@@ -244,45 +240,52 @@ All four shortcuts are customizable in **Settings → Keybinds** and inside the 
 ### Commands
 
 ```bash
-# Build release binaries and package Quasar.app bundle (macOS)
+# Build release binaries and package Quasar.app
 ./scripts/package.sh
 
-# Build ad-hoc signed Quasar.app + GitHub Release .zip and .sha256 archive
+# Build signed Quasar.app + release .zip and .sha256 archive
 NO_OPEN=1 RELEASE_ARCHIVE=1 ./scripts/package.sh
 
 # Run directly in release mode
 cargo run --release -p quasar
 
-# Synthetic presentation smoke test (exercises FrameSlot -> MetalRenderer -> CAMetalLayer without login)
+# Run workspace tests and Clippy lints
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets
+```
+
+<details>
+<summary><b>Diagnostic & smoke-test commands</b></summary>
+
+```bash
+# Synthetic presentation smoke test (exercises Metal pipeline without login)
 QUASAR_SMOKE_STREAM=1 cargo run --release -p quasar
 
-# Headless live session diagnostic probe for a specific catalog app ID
+# Headless live session diagnostic probe for a catalog app ID
 QUASAR_LIVE_PROBE=1 QUASAR_LIVE_APP_ID=<app_id> cargo run --release -p quasar
-
-# Run all workspace unit tests and Clippy lints
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+</details>
 
 ---
 
 ## Workspace Layout
 
-| Crate                  | Path                 | Responsibility                                                                                                                                                                                                                                                                                                          |
-| :--------------------- | :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `quasar-protocol`      | `crates/protocol`    | Pure wire-protocol logic: launch token/query extraction, `v_7.4.50` SDP codec/TWCC/Opus-RED/HEVC filtering, `FastDeviceOp` input serialization, macOS → Windows VK map, gamepad diffing, GZIP/Zlib/Deflate `.cur`/`.ico`/PNG cursor parser, stream presets.                                                             |
-| `quasar-media`         | `crates/media`       | 64-slot RTP reorder queue, single-buffer H.264/HEVC/AV1 depacketizers + ISO `av1C` builder, VideoToolbox FFI & `FrameSlot`, zero-copy `MetalRenderer` with in-pass glyph-atlas HUD, Opus FEC/PLC + wait-free `LockFreeAudioRing` CoreAudio I/O.                                                                         |
-| `quasar-api`           | `crates/api`         | Boosteroid REST & IPv4-first `wss://` realtime client: QR / Browser sign-in with automatic expiration, `auth-api v2` token & `Authorization-Data` rotation, profile & active subscription parsing, server playgrounds & region routing, launch & warm-resume orchestration.                                             |
-| `quasar-stream`        | `crates/stream`      | Co-located VM gateway pinning + sibling failover + RTT ranking, `LowLatencyRuntime` socket QoS, WebRTC peer connection & dormant `Sendrecv` audio transceiver, RFC 2198 RED audio loop, video decode loop, dual-transport input, live bitrate/audio/mic control, anti-idle pulses.                                      |
-| `quasar`               | `crates/app`         | `winit` event loop, 0 Hz idle-settling `egui`/`wgpu` library/servers/account/settings UI, GitHub Releases self-updater (`nnocte/quasar`), native AppKit/`CAMetalLayer` stream view & detached Session Overlay, `NSActivityOptions::UserInteractive`, locked/absolute input capture, 1 kHz `gilrs` thread, AWDL manager. |
-| `quasar-awdl-helper`   | `crates/awdl-helper` | Zero-polling `SMAppService` LaunchDaemon helper that toggles `awdl0` over XPC during streaming and restores it automatically on exit.                                                                                                                                                                                   |
-| `rtc-turn` *(patched)* | `crates/rtc-turn`    | Vendored `rtc-turn 0.21.2` patched via `[patch.crates-io]` for upstream `webrtc#862`.                                                                                                                                                                                                                                   |
+| Crate                  | Path                 | Responsibility |
+| :--------------------- | :------------------- | :------------- |
+| `quasar-protocol`      | `crates/protocol`    | Wire-protocol logic: SDP codec/audio negotiation, input serialization, key/gamepad mapping, cursor decoding, and stream presets. |
+| `quasar-media`         | `crates/media`       | RTP reorder & depacketization, VideoToolbox hardware decode, zero-copy Metal renderer (VSync-off & `CADisplayLink` VSync), in-pass HUD, and wait-free CoreAudio I/O. |
+| `quasar-api`           | `crates/api`         | Boosteroid REST and WebSocket client: QR/browser sign-in, library, server playgrounds, VM queue tracking, and session launch/resume. |
+| `quasar-stream`        | `crates/stream`      | Gateway pinning, QoS-tuned WebRTC transport, RED-aware audio loop, video decode loop, dual-lane input routing, and live stream controls. |
+| `quasar`               | `crates/app`         | Native macOS app shell: `egui`/`wgpu` UI, AppKit stream view & overlay, input/gamepad capture, AWDL manager, and GitHub Releases self-updater. |
+| `quasar-awdl-helper`   | `crates/awdl-helper` | Zero-polling `SMAppService` LaunchDaemon helper that disables `awdl0` during streaming and restores it on exit. |
+| `rtc-turn` *(patched)* | `crates/rtc-turn`    | Vendored `rtc-turn 0.21.2` with a fix for upstream `webrtc#862`. |
 
 ---
 
 ## Why I Built Quasar
 
-The official app and other open-source alternatives are built on cross-platform stacks, so they never felt quite as responsive on macOS as I wanted. You can't do much about server ping, but client-side input lag and overhead are a big part of the delay that you actually can fix. So I built Quasar to push macOS and Metal as far as they can go, and made it open-source so everyone can benefit.
+The official app and other open-source alternatives are built on cross-platform stacks, so they never felt quite as responsive on macOS as I wanted. You can't do much about server ping, but client-side input lag and overhead are a big part of the delay you actually can fix. So I built Quasar to push macOS and Metal as far as they can go, and made it open-source so everyone can benefit.
 
 ---
 
