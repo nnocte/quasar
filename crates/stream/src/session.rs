@@ -1181,7 +1181,7 @@ impl PeerConnectionEventHandler for PcHandler {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedBlock<'a> {
     pub payload_type: u8,
     pub ts_offset: u32,
@@ -2084,6 +2084,7 @@ async fn run_video_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
 
 const AUDIO_REORDER_WINDOW: usize = 8;
 const AUDIO_REORDER_STALL_TIMEOUT: Duration = Duration::from_millis(12);
+const MAX_RED_RECOVERY_BLOCKS: usize = 3;
 
 #[derive(Clone)]
 struct AudioPacketItem {
@@ -2238,6 +2239,127 @@ impl AudioReorderQueue {
         self.buffered_count = 0;
         self.gap_opened_at = None;
     }
+
+    fn peek_next_buffered(&self) -> Option<(usize, &AudioPacketItem)> {
+        if self.buffered_count == 0 {
+            return None;
+        }
+        let expected = self.expected_seq?;
+        for offset in 1..AUDIO_REORDER_WINDOW {
+            let seq = expected.wrapping_add(offset as u16);
+            let idx = (seq as usize) & (AUDIO_REORDER_WINDOW - 1);
+            if let Some(pkt) = self.slots[idx].as_ref() {
+                if pkt.seq == seq {
+                    return Some((offset, pkt));
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_bypass_red_stall(
+        &mut self,
+        now: Instant,
+        last_ts: Option<u32>,
+        last_pkt_samples: usize,
+        opus_pt: u8,
+        red_pt: u8,
+        track_is_red: bool,
+        red_hdr_overflow: &mut Vec<(u8, u32, usize)>,
+    ) -> bool {
+        let Some((gap, head)) = self.peek_next_buffered() else {
+            return false;
+        };
+        if !red_packet_covers_gap(
+            head,
+            gap,
+            last_ts,
+            last_pkt_samples,
+            opus_pt,
+            red_pt,
+            track_is_red,
+            red_hdr_overflow,
+        ) {
+            return false;
+        }
+        self.force_advance(now);
+        true
+    }
+}
+
+fn select_recoverable_red_blocks<'a>(
+    red_blocks: &[RedBlock<'a>],
+    opus_pt: u8,
+    ts: u32,
+    prev_ts: u32,
+    out: &mut [RedBlock<'a>; 4],
+) -> usize {
+    let mut count = 0usize;
+    for blk in red_blocks {
+        if blk.data.is_empty()
+            || (opus_pt != 0 && blk.payload_type != opus_pt)
+            || blk.ts_offset == 0
+            || ts.wrapping_sub(blk.ts_offset).wrapping_sub(prev_ts) as i32 <= 0
+        {
+            continue;
+        }
+        if out[..count].iter().any(|existing| existing.ts_offset == blk.ts_offset) {
+            continue;
+        }
+        if count < out.len() {
+            out[count] = *blk;
+            count += 1;
+        }
+    }
+    out[..count].sort_unstable_by_key(|b| std::cmp::Reverse(b.ts_offset));
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+fn red_packet_covers_gap(
+    pkt: &AudioPacketItem,
+    seq_gap: usize,
+    last_ts: Option<u32>,
+    last_pkt_samples: usize,
+    opus_pt: u8,
+    red_pt: u8,
+    track_is_red: bool,
+    red_hdr_overflow: &mut Vec<(u8, u32, usize)>,
+) -> bool {
+    let pkt_is_red = if red_pt != 0 { pkt.payload_type == red_pt } else { track_is_red };
+    if !pkt_is_red {
+        return false;
+    }
+    let Some(prev_ts) = last_ts else {
+        return false;
+    };
+    let Some(missing_packets) = compute_missing_audio_packets(seq_gap, Some(prev_ts), pkt.timestamp, last_pkt_samples)
+    else {
+        return false;
+    };
+    if missing_packets == 0 || missing_packets != seq_gap || missing_packets > MAX_RED_RECOVERY_BLOCKS {
+        return false;
+    }
+    let empty = RedBlock { payload_type: 0, ts_offset: 0, data: &[] };
+    let mut red_blocks = [empty; 4];
+    let mut red_count = 0usize;
+    let Some((primary_pt, primary)) =
+        parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, red_hdr_overflow)
+    else {
+        return false;
+    };
+    if primary.is_empty() || (opus_pt != 0 && primary_pt != opus_pt) || red_count == 0 {
+        return false;
+    }
+    let mut recoverable = [empty; 4];
+    select_recoverable_red_blocks(
+        &red_blocks[..red_count],
+        opus_pt,
+        pkt.timestamp,
+        prev_ts,
+        &mut recoverable,
+    ) >= missing_packets
 }
 
 fn compute_missing_audio_packets(
@@ -2420,107 +2542,116 @@ async fn run_audio_loop(track: Arc<dyn TrackRemote>, inner: Arc<SessionInner>, m
         let opus_pt = inner.audio_opus_pt.load(Ordering::Acquire);
         let red_pt = inner.audio_red_pt.load(Ordering::Acquire);
 
-        while let Some(ordered) = reorder.pop_ready() {
-            let pkt = ordered.packet;
-            let ts = pkt.timestamp;
-            let pt = pkt.payload_type;
-            let pkt_is_red = if red_pt != 0 { pt == red_pt } else { track_is_red };
+        loop {
+            while let Some(ordered) = reorder.pop_ready() {
+                let pkt = ordered.packet;
+                let ts = pkt.timestamp;
+                let pt = pkt.payload_type;
+                let pkt_is_red = if red_pt != 0 { pt == red_pt } else { track_is_red };
 
-            let mut red_blocks = [
-                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-                RedBlock { payload_type: 0, ts_offset: 0, data: &[] },
-            ];
-            let mut red_count = 0usize;
-            let opus_payload: &[u8] = if pkt_is_red {
-                red_packets += 1;
-                match parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, &mut red_hdr_overflow) {
-                    Some((primary_pt, primary))
-                        if !primary.is_empty() && (opus_pt == 0 || primary_pt == opus_pt) =>
-                    {
-                        primary
+                let empty_red = RedBlock { payload_type: 0, ts_offset: 0, data: &[] };
+                let mut red_blocks = [empty_red; 4];
+                let mut red_count = 0usize;
+                let opus_payload: &[u8] = if pkt_is_red {
+                    red_packets += 1;
+                    match parse_rfc2198_red_fast(&pkt.payload, &mut red_blocks, &mut red_count, &mut red_hdr_overflow) {
+                        Some((primary_pt, primary))
+                            if !primary.is_empty() && (opus_pt == 0 || primary_pt == opus_pt) =>
+                        {
+                            primary
+                        }
+                        _ => {
+                            skipped_pt += 1;
+                            continue;
+                        }
                     }
-                    _ => {
-                        skipped_pt += 1;
+                } else if opus_pt != 0 && pt != opus_pt {
+                    skipped_pt += 1;
+                    continue;
+                } else {
+                    if pkt.payload.is_empty() {
                         continue;
                     }
-                }
-            } else if opus_pt != 0 && pt != opus_pt {
-                skipped_pt += 1;
-                continue;
-            } else {
-                if pkt.payload.is_empty() {
+                    &pkt.payload
+                };
+
+                let Some(missing_packets) = compute_missing_audio_packets(ordered.seq_gap, last_ts, ts, last_pkt_samples)
+                else {
+                    dup_ts_dropped += 1;
                     continue;
-                }
-                &pkt.payload
-            };
+                };
 
-            let Some(missing_packets) = compute_missing_audio_packets(ordered.seq_gap, last_ts, ts, last_pkt_samples)
-            else {
-                dup_ts_dropped += 1;
-                continue;
-            };
-
-            if missing_packets > 0 {
-                let mut recovered_by_red = 0usize;
-                if pkt_is_red && red_count > 0 {
-                    if let Some(prev_ts) = last_ts {
-                        let mut candidates: Vec<&RedBlock<'_>> = red_blocks[..red_count]
-                            .iter()
-                            .filter(|b| {
-                                !b.data.is_empty()
-                                    && (opus_pt == 0 || b.payload_type == opus_pt)
-                                    && b.ts_offset > 0
-                                    && ts.wrapping_sub(b.ts_offset).wrapping_sub(prev_ts) as i32 > 0
-                            })
-                            .collect();
-                        candidates.sort_by_key(|b| std::cmp::Reverse(b.ts_offset));
-                        for blk in candidates.into_iter().take(missing_packets.min(3)) {
-                            if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
-                                let frames = spc.min(scratch.len() / 2);
-                                push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
-                                recovered_by_red += 1;
-                                red_recovered_total += 1;
+                if missing_packets > 0 {
+                    let mut recovered_by_red = 0usize;
+                    if pkt_is_red && red_count > 0 {
+                        if let Some(prev_ts) = last_ts {
+                            let mut candidates = [empty_red; 4];
+                            let candidate_count = select_recoverable_red_blocks(
+                                &red_blocks[..red_count],
+                                opus_pt,
+                                ts,
+                                prev_ts,
+                                &mut candidates,
+                            );
+                            for blk in &candidates[..candidate_count.min(missing_packets.min(MAX_RED_RECOVERY_BLOCKS))] {
+                                if let Ok(spc) = decoder.decode(blk.data, &mut scratch) {
+                                    let frames = spc.min(scratch.len() / 2);
+                                    push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                                    recovered_by_red += 1;
+                                    red_recovered_total += 1;
+                                }
                             }
                         }
                     }
-                }
 
-                let still_missing = missing_packets.saturating_sub(recovered_by_red);
-                let (buf_frames, target_frames) = audio_ring_state(&inner);
-                let conceal = concealment_frames_to_emit(still_missing, buf_frames, target_frames);
-                if conceal > 0 {
-                    let recovered = decoder
-                        .decode_fec(opus_payload, &mut scratch)
-                        .or_else(|_| decoder.decode_with_plc(&mut scratch));
-                    if let Ok(spc) = recovered {
-                        let frames = spc.min(scratch.len() / 2);
-                        push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
-                        conceal_frames += 1;
-                    }
-                }
-            }
-            last_ts = Some(ts);
-
-            match decoder.decode(opus_payload, &mut scratch) {
-                Ok(samples_per_channel) => {
-                    consecutive_decode_errors = 0;
-                    last_pkt_samples = samples_per_channel.clamp(120, 2880);
-                    let frames = samples_per_channel.min(scratch.len() / 2);
-                    push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
-                }
-                Err(_) => {
-                    decode_errors += 1;
-                    if consecutive_decode_errors < 2 {
-                        if let Ok(spc) = decoder.decode_with_plc(&mut scratch) {
+                    let still_missing = missing_packets.saturating_sub(recovered_by_red);
+                    let (buf_frames, target_frames) = audio_ring_state(&inner);
+                    let conceal = concealment_frames_to_emit(still_missing, buf_frames, target_frames);
+                    if conceal > 0 {
+                        let recovered = decoder
+                            .decode_fec(opus_payload, &mut scratch)
+                            .or_else(|_| decoder.decode_with_plc(&mut scratch));
+                        if let Ok(spc) = recovered {
                             let frames = spc.min(scratch.len() / 2);
                             push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
                             conceal_frames += 1;
                         }
                     }
-                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
                 }
+                last_ts = Some(ts);
+
+                match decoder.decode(opus_payload, &mut scratch) {
+                    Ok(samples_per_channel) => {
+                        consecutive_decode_errors = 0;
+                        last_pkt_samples = samples_per_channel.clamp(120, 2880);
+                        let frames = samples_per_channel.min(scratch.len() / 2);
+                        push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                    }
+                    Err(_) => {
+                        decode_errors += 1;
+                        if consecutive_decode_errors < 2 {
+                            if let Ok(spc) = decoder.decode_with_plc(&mut scratch) {
+                                let frames = spc.min(scratch.len() / 2);
+                                push_audio_frames(&inner, &mut output_tried, &mut last_reopen, &scratch[..frames * 2]);
+                                conceal_frames += 1;
+                            }
+                        }
+                        consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                    }
+                }
+            }
+
+            // WHY: release immediately when lossless RFC 2198 RED already covers the gap instead of stalling 12 ms into CoreAudio underruns; never bypass for lossy Opus FEC.
+            if !reorder.try_bypass_red_stall(
+                now,
+                last_ts,
+                last_pkt_samples,
+                opus_pt,
+                red_pt,
+                track_is_red,
+                &mut red_hdr_overflow,
+            ) {
+                break;
             }
         }
     }
@@ -4955,5 +5086,250 @@ mod tests {
 
         let opus_only = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\n";
         assert_eq!(parse_audio_answer_pts(opus_only), (111, 0));
+    }
+
+    fn build_red_payload(redundant: &[(u8, u32, &[u8])], primary_pt: u8, primary: &[u8]) -> bytes::Bytes {
+        let mut out = Vec::new();
+        for &(pt, ts_offset, data) in redundant {
+            out.push(0x80 | (pt & 0x7F));
+            out.push(((ts_offset >> 6) & 0xFF) as u8);
+            out.push((((ts_offset & 0x3F) << 2) as u8) | (((data.len() >> 8) & 0x03) as u8));
+            out.push((data.len() & 0xFF) as u8);
+        }
+        out.push(primary_pt & 0x7F);
+        for &(_, _, data) in redundant {
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(primary);
+        bytes::Bytes::from(out)
+    }
+
+    #[test]
+    fn red_bypass_releases_single_and_multi_block_gaps_and_drops_late_originals() {
+        let mut q = AudioReorderQueue::new();
+        let mut overflow = Vec::new();
+        let t0 = Instant::now();
+        let mk_red = |seq: u16, ts: u32, blocks: &[(u8, u32, &[u8])], primary: &[u8]| AudioPacketItem {
+            seq,
+            timestamp: ts,
+            payload_type: 63,
+            payload: build_red_payload(blocks, 111, primary),
+        };
+
+        q.push(mk_red(100, 960, &[], b"p100"), t0);
+        assert_eq!(q.pop_ready().unwrap().packet.seq, 100);
+        let mut last_ts = Some(960u32);
+
+        q.push(mk_red(102, 2880, &[(111, 960, b"r101")], b"p102"), t0 + Duration::from_millis(40));
+        assert!(q.pop_ready().is_none());
+        assert!(q.try_bypass_red_stall(
+            t0 + Duration::from_millis(40),
+            last_ts,
+            960,
+            111,
+            63,
+            true,
+            &mut overflow,
+        ));
+        assert!(q.stall_deadline().is_none());
+        let p102 = q.pop_ready().expect("single-loss RED immediate bypass");
+        assert_eq!((p102.packet.seq, p102.seq_gap), (102, 1));
+        assert_eq!(q.stats.gaps_opened, 1);
+        last_ts = Some(p102.packet.timestamp);
+
+        q.push(mk_red(101, 1920, &[(111, 960, b"r100")], b"p101"), t0 + Duration::from_millis(43));
+        assert!(q.pop_ready().is_none());
+        assert_eq!(q.stats.late_packets, 1);
+
+        q.push(
+            mk_red(105, 5760, &[(111, 1920, b"r103"), (111, 960, b"r104")], b"p105"),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(q.try_bypass_red_stall(
+            t0 + Duration::from_millis(100),
+            last_ts,
+            960,
+            111,
+            63,
+            true,
+            &mut overflow,
+        ));
+        let p105 = q.pop_ready().expect("two-block RED immediate bypass");
+        assert_eq!((p105.packet.seq, p105.seq_gap), (105, 2));
+        last_ts = Some(p105.packet.timestamp);
+
+        q.push(
+            mk_red(
+                109,
+                9600,
+                &[(111, 2880, b"r106"), (111, 1920, b"r107"), (111, 960, b"r108")],
+                b"p109",
+            ),
+            t0 + Duration::from_millis(180),
+        );
+        assert!(q.try_bypass_red_stall(
+            t0 + Duration::from_millis(180),
+            last_ts,
+            960,
+            111,
+            63,
+            true,
+            &mut overflow,
+        ));
+        let p109 = q.pop_ready().expect("three-block RED immediate bypass");
+        assert_eq!((p109.packet.seq, p109.seq_gap), (109, 3));
+        assert!(q.stall_deadline().is_none());
+
+        let wrap_prev = u32::MAX - 500;
+        let wrap_ts = wrap_prev.wrapping_add(1920);
+        let wrap_pkt = mk_red(111, wrap_ts, &[(111, 960, b"r110")], b"p111");
+        assert!(red_packet_covers_gap(&wrap_pkt, 1, Some(wrap_prev), 960, 111, 63, true, &mut overflow));
+    }
+
+    #[test]
+    fn red_bypass_preserves_stall_for_partial_invalid_buffered_and_non_red_and_chains_recovery() {
+        let mut overflow = Vec::new();
+        let t0 = Instant::now();
+        let mk_red = |seq: u16, ts: u32, blocks: &[(u8, u32, &[u8])], primary: &[u8]| AudioPacketItem {
+            seq,
+            timestamp: ts,
+            payload_type: 63,
+            payload: build_red_payload(blocks, 111, primary),
+        };
+        let mk_opus = |seq: u16, ts: u32| AudioPacketItem {
+            seq,
+            timestamp: ts,
+            payload_type: 111,
+            payload: bytes::Bytes::from_static(b"opus"),
+        };
+
+        let mut q = AudioReorderQueue::new();
+        q.push(mk_red(100, 960, &[], b"p100"), t0);
+        assert_eq!(q.pop_ready().unwrap().packet.seq, 100);
+        let mut last_ts = Some(960u32);
+
+        q.push(mk_red(103, 3840, &[(111, 960, b"r102")], b"p103"), t0 + Duration::from_millis(60));
+        assert!(!q.try_bypass_red_stall(
+            t0 + Duration::from_millis(60),
+            last_ts,
+            960,
+            111,
+            63,
+            true,
+            &mut overflow,
+        ));
+        assert!(q.stall_deadline().is_some());
+
+        q.push(mk_red(101, 1920, &[(111, 960, b"r100")], b"p101"), t0 + Duration::from_millis(63));
+        let p101 = q.pop_ready().expect("101 arrives in order");
+        assert_eq!((p101.packet.seq, p101.seq_gap), (101, 0));
+        assert!(q.pop_ready().is_none());
+        last_ts = Some(p101.packet.timestamp);
+
+        assert!(q.try_bypass_red_stall(
+            t0 + Duration::from_millis(63),
+            last_ts,
+            960,
+            111,
+            63,
+            true,
+            &mut overflow,
+        ));
+        let p103 = q.pop_ready().expect("buffered 103 bypasses once 101 narrows gap to 1");
+        assert_eq!((p103.packet.seq, p103.seq_gap), (103, 1));
+        assert!(q.stall_deadline().is_none());
+
+        let mut q2 = AudioReorderQueue::new();
+        q2.push(mk_red(100, 960, &[], b"p100"), t0);
+        let _ = q2.pop_ready();
+        q2.push(mk_red(103, 3840, &[(111, 960, b"r102")], b"p103"), t0 + Duration::from_millis(1));
+        assert!(!q2.try_bypass_red_stall(t0 + Duration::from_millis(1), Some(960), 960, 111, 63, true, &mut overflow));
+        q2.push(mk_red(102, 2880, &[(111, 960, b"r101")], b"p102"), t0 + Duration::from_millis(2));
+        assert!(q2.try_bypass_red_stall(t0 + Duration::from_millis(2), Some(960), 960, 111, 63, true, &mut overflow));
+        let first = q2.pop_ready().expect("102 bypasses");
+        let second = q2.pop_ready().expect("103 drains consecutively");
+        assert_eq!((first.packet.seq, first.seq_gap), (102, 1));
+        assert_eq!((second.packet.seq, second.seq_gap), (103, 0));
+        assert!(q2.stall_deadline().is_none());
+
+        let mut q3 = AudioReorderQueue::new();
+        q3.push(mk_opus(100, 960), t0);
+        let _ = q3.pop_ready();
+        q3.push(mk_opus(102, 2880), t0 + Duration::from_millis(1));
+        assert!(!q3.try_bypass_red_stall(t0 + Duration::from_millis(1), Some(960), 960, 111, 63, true, &mut overflow));
+        q3.push(
+            mk_red(103, 3840, &[(111, 1920, b"r101"), (111, 960, b"r102")], b"p103"),
+            t0 + Duration::from_millis(2),
+        );
+        assert!(!q3.try_bypass_red_stall(t0 + Duration::from_millis(2), Some(960), 960, 111, 63, true, &mut overflow));
+        assert!(q3.stall_deadline().is_some());
+        q3.push(mk_opus(101, 1920), t0 + Duration::from_millis(4));
+        assert_eq!(q3.pop_ready().unwrap().packet.seq, 101);
+        assert_eq!(q3.pop_ready().unwrap().packet.seq, 102);
+        assert_eq!(q3.pop_ready().unwrap().packet.seq, 103);
+        assert_eq!(q3.stats.gaps_healed, 1);
+
+        let dup_offset = mk_red(103, 3840, &[(111, 960, b"a"), (111, 960, b"b")], b"p103");
+        assert!(!red_packet_covers_gap(&dup_offset, 2, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let empty_red = mk_red(102, 2880, &[(111, 960, b"")], b"p102");
+        assert!(!red_packet_covers_gap(&empty_red, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let empty_primary = mk_red(102, 2880, &[(111, 960, b"r101")], b"");
+        assert!(!red_packet_covers_gap(&empty_primary, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let wrong_red_pt = mk_red(102, 2880, &[(13, 960, b"cn")], b"p102");
+        assert!(!red_packet_covers_gap(&wrong_red_pt, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let wrong_primary_pt = AudioPacketItem {
+            seq: 102,
+            timestamp: 2880,
+            payload_type: 63,
+            payload: build_red_payload(&[(111, 960, b"r101")], 13, b"cn"),
+        };
+        assert!(!red_packet_covers_gap(&wrong_primary_pt, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let stale_block = mk_red(102, 2880, &[(111, 1920, b"r100")], b"p102");
+        assert!(!red_packet_covers_gap(&stale_block, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let zero_offset = mk_red(102, 2880, &[(111, 0, b"r102")], b"p102");
+        assert!(!red_packet_covers_gap(&zero_offset, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let malformed = AudioPacketItem {
+            seq: 102,
+            timestamp: 2880,
+            payload_type: 63,
+            payload: bytes::Bytes::from_static(&[0x80 | 111, 0x0F]),
+        };
+        assert!(!red_packet_covers_gap(&malformed, 1, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let over_cap = mk_red(
+            105,
+            5760,
+            &[(111, 3840, b"1"), (111, 2880, b"2"), (111, 1920, b"3"), (111, 960, b"4")],
+            b"p105",
+        );
+        assert!(!red_packet_covers_gap(&over_cap, 4, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let mixed_ptime = mk_red(103, 2880, &[(111, 480, b"r102")], b"p103");
+        assert!(!red_packet_covers_gap(&mixed_ptime, 2, Some(960), 960, 111, 63, true, &mut overflow));
+
+        let valid_single = mk_red(102, 2880, &[(111, 960, b"r101")], b"p102");
+        assert!(!red_packet_covers_gap(&valid_single, 1, None, 960, 111, 63, true, &mut overflow));
+
+        let opus_pkt = mk_opus(102, 2880);
+        assert!(!red_packet_covers_gap(&opus_pkt, 1, Some(960), 960, 111, 0, false, &mut overflow));
+
+        let empty = RedBlock { payload_type: 0, ts_offset: 0, data: &[] };
+        let input = [
+            RedBlock { payload_type: 111, ts_offset: 960, data: b"new" },
+            RedBlock { payload_type: 111, ts_offset: 1920, data: b"old" },
+            RedBlock { payload_type: 111, ts_offset: 960, data: b"dup" },
+        ];
+        let mut selected = [empty; 4];
+        let count = select_recoverable_red_blocks(&input, 111, 3840, 960, &mut selected);
+        assert_eq!(count, 2);
+        assert_eq!(selected[0].ts_offset, 1920);
+        assert_eq!(selected[1].ts_offset, 960);
     }
 }
